@@ -56,7 +56,9 @@ Method and numbers come from a backtest on the real HA data (Oct 2026):
 - **Away:** events in the same calendar whose title contains `borta`, `bortrest` or
   `away` (`forecast.AWAY_WORDS`, all-day events too) mark the quarters they cover as
   `away`: no weekend reserve there. The battery keeps `battery_reserve_soc`, and the
-  load profile is not lowered.
+  load profile is not lowered. `examples/comfort/weekend_away_question_automation.yml`
+  asks on Thursday evening (a phone notification with Hemma/Borta) and adds the
+  weekend's "Borta" event.
 - An added, moved or removed event (not yet ended) updates the forecast and the plan
   within 5 minutes; the calendar is read every 5 minutes and compared.
 - Output: a `forecast.Forecast` in `hass.data[DOMAIN]["forecast"]`: a `timeline` and

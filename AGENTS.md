@@ -21,7 +21,7 @@ each holds the method, the backtests behind its numbers and its HA entities.
 | `docs/battery-plan.md` | The optimizer, modes and costs, power charges, the reserve, price estimates, the car in the optimizer, the inverter scripts and Solis Remote Dispatch |
 | `docs/heat-pump.md` | Heat pump economy, COP, district heating prices, its draw and its plan |
 | `docs/car.md` | Car charging: need, deadline, charger states, `ev_action` |
-| `docs/main-fuse.md` | The per-phase fuse guard |
+| `docs/main-fuse.md` | The per-phase fuse guard and the live peak guard |
 | `docs/comfort.md` | Indoor temperature schedules (WIP) and the owner's heating system |
 | `docs/households.md` | The owner's house, loads and grid tariff (Tekniska verken), the tariff model and presets, Oscar's home (the other homes' quirks are in the topic they concern) |
 
@@ -64,6 +64,8 @@ make check          # all checks: scripts/check.sh
 make hooks          # enable the git hooks
 make format         # ruff format
 ./local_deploy.sh   # deploy to local ha_demo and restart it
+uv run python scripts/replay.py --start 2026-10-01 --end 2026-11-01 \
+  --tariff tekniska_verken_alternativ --variant peak_days=none,7  # replay an optimizer change
 ```
 
 - Dependencies are managed with uv: runtime ones under `[project]` and test/lint

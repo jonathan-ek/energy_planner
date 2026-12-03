@@ -1,0 +1,62 @@
+# Asks on Thursday evening whether anyone is home at the weekend. "Borta" adds an
+# all-day "Borta" event Sat-Sun to the planner calendar, which the planner reads as
+# away (no weekend reserve; comfort's day_kind gives the away schedule once wired).
+# Not asked when an away event already covers Saturday. Change notify.* to your phone.
+alias: Fråga om helgen
+id: energy_planner_weekend_question
+mode: queued
+triggers:
+  - trigger: time
+    at: "19:00:00"
+    id: ask
+  - trigger: event
+    event_type: mobile_app_notification_action
+    event_data:
+      action: WEEKEND_AWAY
+    id: away
+conditions: []
+actions:
+  - variables:
+      saturday: "{{ (now() + timedelta(days=(5 - now().weekday()) % 7)).date() }}"
+      monday: "{{ (now() + timedelta(days=(5 - now().weekday()) % 7 + 2)).date() }}"
+  - choose:
+      - conditions:
+          - condition: trigger
+            id: ask
+          - condition: time
+            weekday: thu
+        sequence:
+          - action: calendar.get_events
+            target:
+              entity_id: calendar.energiplan
+            data:
+              start_date_time: "{{ saturday }} 00:00:00"
+              end_date_time: "{{ saturday }} 23:59:59"
+            response_variable: events
+          - condition: template
+            value_template: >-
+              {{ events['calendar.energiplan'].events
+                 | selectattr('summary', 'search', 'borta|bortrest|away', ignorecase=True)
+                 | list | count == 0 }}
+          - action: notify.mobile_app_pixel_8
+            data:
+              title: Helgen
+              message: Är någon hemma i helgen?
+              data:
+                tag: weekend_question
+                actions:
+                  - action: WEEKEND_HOME
+                    title: Hemma
+                  - action: WEEKEND_AWAY
+                    title: Borta
+      - conditions:
+          - condition: trigger
+            id: away
+        sequence:
+          - action: calendar.create_event
+            target:
+              entity_id: calendar.energiplan
+            data:
+              summary: Borta
+              start_date: "{{ saturday }}"
+              end_date: "{{ monday }}"

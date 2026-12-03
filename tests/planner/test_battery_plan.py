@@ -620,7 +620,8 @@ async def test_import_history_is_the_lowest_source_per_hour():
     ):
 
         async def history(ids):
-            return await battery_plan._hourly_import(MagicMock(), ids, h10, None)
+            # At an hour's start: no part of the hour to add
+            return await battery_plan._hourly_import(MagicMock(), ids, h10, h12)
 
         both = await history(["sensor.counter", "sensor.power"])
         single = await history("sensor.counter")
@@ -632,6 +633,58 @@ async def test_import_history_is_the_lowest_source_per_hour():
     # The hour after the gap is dropped, the next one counts again
     assert gap == {h12: 2.0}
     assert none == {}
+
+
+async def test_import_history_holds_the_current_hour_so_far():
+    """Test that a plan made mid-hour gets the hour's import before its quarter.
+
+    5-minute rows from the one before the hour to the plan's quarter (10:30 at
+    10:31, also 10:30 at 10:40: the plan's first quarter is not counted twice).
+    Without the row before the hour (a gap) the hour is left out, as in the hourly
+    history; a lagging last row only leaves out its energy.
+    """
+    h10 = dt.datetime(2026, 10, 25, 10, tzinfo=dt.UTC)
+    five = dt.timedelta(minutes=5)
+    rows = [
+        {"start": (h10 + five * i).timestamp(), "change": 0.5} for i in range(-1, 12)
+    ]
+    stats = {
+        "hour": {"sensor.a": []},
+        # sensor.b: no row before the hour, sensor.c: the 10:25 row lags
+        "5minute": {"sensor.a": rows, "sensor.b": rows[1:], "sensor.c": rows[:6]},
+    }
+    recorder = MagicMock()
+    recorder.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
+    with (
+        patch.object(battery_plan, "get_instance", return_value=recorder),
+        patch.object(
+            battery_plan,
+            "statistics_during_period",
+            # As the recorder: rows starting in [start, end)
+            lambda _hass, start, end, ids, period, *_: {
+                i: [
+                    row
+                    for row in stats[period].get(i, [])
+                    if start.timestamp() <= row["start"] < end.timestamp()
+                ]
+                for i in ids
+            },
+        ),
+    ):
+        now = h10 + dt.timedelta(minutes=31)
+        assert await battery_plan._hourly_import(MagicMock(), "sensor.a", h10, now) == {
+            h10: 3.0
+        }
+        both = ["sensor.a", "sensor.b"]
+        assert await battery_plan._hourly_import(MagicMock(), both, h10, now) == {}
+        lagging = ["sensor.a", "sensor.c"]
+        assert await battery_plan._hourly_import(MagicMock(), lagging, h10, now) == {
+            h10: 2.5
+        }
+        later = h10 + dt.timedelta(minutes=40)
+        assert await battery_plan._hourly_import(
+            MagicMock(), "sensor.a", h10, later
+        ) == {h10: 3.0}
 
 
 async def test_full_charge_is_recorded(mock_hass):

@@ -126,6 +126,22 @@ async def async_setup_entry(hass, config_entry: ConfigEntry, async_add_devices):
         EnergyPlannerNumberEntity(
             hass,
             {
+                # Days a raised power charge peak has to pay for itself over: the
+                # plan pays its hours' share of them (at most the month's); 0: the
+                # rest of the month
+                "id": "power_charge_days",
+                "name": "Power charge payback days",
+                "min_val": 0,
+                "max_val": 31,
+                "step": 1,
+                "unit_of_measurement": UnitOfTime.DAYS,
+                "enabled": True,
+                "data_store": "config",
+            },
+        ),
+        EnergyPlannerNumberEntity(
+            hass,
+            {
                 # Extra energy to keep for unplanned weekend load, Sat/Sun 16-20
                 "id": "forecast_weekend_reserve",
                 "name": "Weekend reserve",

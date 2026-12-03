@@ -24,6 +24,7 @@ from .actions import Actions, Situation, resolve
 from .battery_optimizer import Limit
 from .forecast import Forecast
 from .prices import async_update_prices, spot_at
+from .timeline import hour_start, quarter_start
 from .tariff import fuse_power
 from .utils import get_tariff
 
@@ -45,6 +46,10 @@ async def _hourly_import(hass: HomeAssistant, statistic_ids, start, end):
     An hour also only counts when its source has the hour before: after a gap (HA or
     the meter down) the first hour holds the whole gap's energy, also with one source.
     UTC keys: local ones would make the two hours when DST ends one.
+    The hour `end` is in has no hourly row yet: it holds the energy so far, from the
+    5-minute statistics up to `end`'s quarter (the plan's first), left out when the
+    row before the hour is missing (a gap), so a plan made mid-hour counts what the
+    hour already took.
     """
     if not statistic_ids:
         return {}
@@ -73,7 +78,39 @@ async def _hourly_import(hass: HomeAssistant, statistic_ids, start, end):
         if sources
         else set()
     )
-    return {h: min(source[h] for source in sources) for h in hours if h >= start}
+    hourly = {h: min(source[h] for source in sources) for h in hours if h >= start}
+    current, until = hour_start(end), quarter_start(end)
+    if until > current >= start:
+        step = dt.timedelta(minutes=5)
+        short = await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            current - step,  # the first row's previous one, as above
+            until,
+            set(ids),
+            "5minute",
+            {"energy": "kWh"},
+            {"change"},
+        )
+        # Only the row before the hour must be there (else the first row may hold a
+        # gap's energy from before it); later ones may lag (compiled after each
+        # 5 minutes) or follow a gap within the hour, whose energy is the hour's
+        first = (current - step).timestamp()
+        sums = []
+        for statistic_id in ids:
+            rows = short.get(statistic_id, [])
+            if any(row["start"] == first for row in rows):
+                sums.append(
+                    sum(
+                        change
+                        for row in rows
+                        if row["start"] > first
+                        and (change := row.get("change")) is not None
+                    )
+                )
+        if sums and len(sums) == len(ids):
+            hourly[current] = min(sums)
+    return hourly
 
 
 def car_status(hass: HomeAssistant) -> str | None:
@@ -361,6 +398,7 @@ async def async_update_plan(hass: HomeAssistant) -> None:
         export_history=await _hourly_import(
             hass, settings.get(config, "grid_export_sensor"), month_start, now
         ),
+        peak_days=settings.number(config, "power_charge_days"),
     )
     plan = await hass.async_add_executor_job(
         functools.partial(planning.build_plan, inputs)

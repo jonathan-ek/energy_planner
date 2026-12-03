@@ -1,0 +1,64 @@
+# The owner's district heating day schedule (replaces the three "Temperatur
+# fjärrvärme" automations), plus 1 °C on Entréplan while the heat pump is planned off
+# for a long time: the hall then cools 1-2 °C (Nov 2026: about 19 °C), and the radiators
+# and floors around it make up for part of it. Short off runs are left alone.
+#
+# "Long" uses the plan's run end (`until` of sensor.energy_planner_heat_pump_action),
+# so the boost starts when an off run of at least 6 h starts and ends 6 h before the
+# heat pump is planned on again (the rooms are slow, the heat pump is the fast source).
+# The plan only reaches as far as the known prices, so a run that goes on past them
+# shows as ending there. Above the RVA36's summer limit the radiators are off anyway.
+alias: Temperatur fjärrvärme
+description: ""
+triggers:
+  - trigger: time
+    at: "06:00:00"
+  - trigger: time
+    at: "09:00:00"
+  - trigger: time
+    at: "20:00:00"
+  # Boost on and off: the same test as `boost` (triggers can not read variables).
+  - trigger: template
+    value_template: >-
+      {% set a = 'sensor.energy_planner_heat_pump_action' %}
+      {% set until = state_attr(a, 'until') %}
+      {{ (is_state(a, 'off') and is_state_attr(a, 'source', 'plan') and until is not none
+         and as_datetime(until) - now() >= timedelta(hours=6)) }}
+  - trigger: template
+    value_template: >-
+      {% set a = 'sensor.energy_planner_heat_pump_action' %}
+      {% set until = state_attr(a, 'until') %}
+      {{ not (is_state(a, 'off') and is_state_attr(a, 'source', 'plan') and until is not none
+         and as_datetime(until) - now() >= timedelta(hours=6)) }}
+  - trigger: homeassistant
+    event: start
+variables:
+  base: >-
+    {% set h = now().hour %}
+    {{ 18.5 if h >= 20 or h < 6 else 19.5 if h < 9 else 20 }}
+  boost: >-
+    {% set a = 'sensor.energy_planner_heat_pump_action' %}
+    {% set until = state_attr(a, 'until') %}
+    {{ is_state(a, 'off') and is_state_attr(a, 'source', 'plan') and until is not none
+       and as_datetime(until) - now() >= timedelta(hours=6) }}
+conditions: []
+actions:
+  - action: climate.set_temperature
+    target:
+      entity_id:
+        - climate.arbetsrum_kallaren
+        - climate.gillestugan
+        - climate.tvattstugan
+    data:
+      temperature: "{{ base }}"
+  - action: climate.set_temperature
+    target:
+      entity_id:
+        - climate.arbetsrum_uppe
+        - climate.badrum
+        - climate.gastrum
+        - climate.sovrum
+        - climate.vardagsrum
+    data:
+      temperature: "{{ base + (1 if boost else 0) }}"
+mode: restart

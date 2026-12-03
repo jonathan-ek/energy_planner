@@ -65,3 +65,8 @@ heat: district heating at the season's energy price against electricity / COP.
   `examples/heat_pump/follow_heat_pump_action_automation.yml` sets `climate.hallen` to `heat` or
   `off` (only from `off` / `heat`, so cooling is left alone); the target stays at
   24 °C for now, to see how much it changes the use.
+- Long off runs: the hall cools (Nov 2026, spot over 4 kr: off 36 h, the hall down to
+  about 19 °C). `examples/heat_pump/district_heating_schedule_automation.yml` is the owner's
+  district heating day schedule (18.5 / 19.5 / 20 °C) with +1 °C on Entréplan's
+  radiators and floors while the plan has the heat pump off for 6 h more or longer
+  (`until`), so short runs do not move the setpoints.

@@ -1,10 +1,14 @@
 """Build the mobile "Elpris" dashboard (Tibber inspired) and its savings package for a home.
 
-python build_elpris_dashboard.py [--site owner|oscar|parents|kidde] [--colors average|plan|action]
+python build_elpris_dashboard.py [--site owner|oscar|parents|kidde|ekangen] [--colors average|plan|action]
 [--push] writes elpris_dashboard[_<site>].yaml and elpris_savings_package[_<site>].yaml (an HA
 package: copy it to the home's packages; the owner's here, the other homes' in local/, which git
 ignores); --push creates/updates the dashboard `dashboard-elpris` over the websocket API. SITES
-holds each home's entity ids, Nord Pool unit and grid fees. What should not be public is in
+holds each home's entity ids, Nord Pool unit and grid fees (fee_js / fee_jinja may use `spot`,
+öre/kWh incl. VAT, for a fee that is a share of it, and fee_js the year `y`). A site without
+a Solis sets its own soc, load, pv, pv_day, load_day and bat_net, and without `flow` gets no
+power flow card; `totals: False` shows savings per day only (no month or total sums, no
+Månader view); package_templates / package_integrations add sensors to its package. What should not be public is in
 elpris_sites.local.json (git ignores it), merged over the site's profile:
 
     {"owner": {"url": "http://<ip>:8123", "token": "~/.ha_token"},
@@ -21,7 +25,8 @@ pushed as `dashboard-elpris-<colors>` and written with the suffix `_<colors>`.
 
 Two more views show what was done: "Utfall" the day before yesterday, yesterday and today with
 the price coloured by the recorded battery action, the battery, SOC and solar, and Tibber-like
-totals (bought, cost, sold, earned, average price, saved); "Månader" the totals per month. Its cards
+totals (bought, cost, sold, earned, average price, saved and its split: solar alone, the
+battery the rest); "Månader" the totals per month. Its cards
 read the recorder's statistics and history themselves (async data_generators).
 """
 
@@ -170,6 +175,44 @@ SITES = {
                          "day_grid_export_77": SOLIS + "today_energy_fed_into_grid"},
         },
     },
+    "ekangen": {
+        # Vibogruppen's Ekängen: five inverters (three Deye, Felicity, GoodWe), no Solis. The
+        # planner plans the batteries above peak shaving's reserves (opti SOC). It can't
+        # deduct VAT (it rents out apartments), so prices include VAT as in the homes
+        "colors": "action",
+        "nordpool": "sensor.nordpool_kwh_se4_sek_3_10_025", "price_scale": 100,  # SEK/kWh
+        # E.ON business tariff incl. VAT: energy tax + transfer fee, part of it a share of the
+        # spot price (the planner's tariff: 2026 16.85 öre + 5.1 %, 2027 8.00 öre + 12.1 %)
+        "fee_js": "45 + (y >= 2027 ? 8 + 0.121 * spot : 16.85 + 0.051 * spot)",
+        "fee_jinja": "45 + ((8 + 0.121 * spot) if now().year >= 2027 else (16.85 + 0.051 * spot))",
+        "sell_jinja": "0",
+        "sell_js": "0",
+        # sensor.nateffekt: the Tibber Pulse × 120, import − export, W
+        "import_kw": "[states('sensor.nateffekt') | float, 0] | max / 1000",
+        "export_kw": "[-(states('sensor.nateffekt') | float), 0] | max / 1000",
+        "bought": "sensor.energy_planner_grid_import",
+        "sold": "sensor.energy_planner_grid_export",
+        "soc": "sensor.energy_planner_opti_soc",
+        "load": "sensor.energy_planner_site_load",
+        "pv": "sensor.energy_planner_pv_power",
+        # Counters and the batteries' net power from the savings package (no history before it)
+        "pv_day": "sensor.elpris_sol_energi",
+        "load_day": "sensor.elpris_forbrukning_energi",
+        "bat_net": "sensor.elpris_batterieffekt",
+        "since": "Sedan november 2026",
+        "note": "Spotpris, energiskatt och överföring (E.ON) inkl. moms. Effektavgiften ingår"
+                " inte, och den är där batterierna sparar mest.",
+        "battery_kw": 50,
+        # Savings per day only: no month or total sums, no Månader view, no power flow card
+        "totals": False,
+        # (name, unique_id, source, extra fields): W integrated to kWh
+        "package_integrations": [("Elpris sol energi", "elpris_pv_energy", "sensor.energy_planner_pv_power",
+                                  {"unit_prefix": "k"}),
+                                 ("Elpris förbrukning energi", "elpris_load_energy",
+                                  "sensor.energy_planner_site_load", {"unit_prefix": "k"})],
+        # package_templates (in the local file: the entity ids carry the inverters' serial numbers):
+        # sensor.elpris_batterieffekt, the batteries' net power, W, negative while charging
+    },
 }
 
 
@@ -203,17 +246,21 @@ NORDPOOL = SITE["nordpool"]
 SCALE = SITE["price_scale"]
 PLAN = "sensor.energy_planner_battery_plan"
 PV_FC = "sensor.energy_planner_pv_forecast"
-SOC = SOLIS + "battery_soc"
+SOC = SITE.get("soc", SOLIS + "battery_soc")
 BAT_NET = SITE["bat_net"]  # W, negative while charging
 PV = SITE.get("pv", SOLIS + "total_pv_power")
-LOAD = SOLIS + "household_load_power"
+LOAD = SITE.get("load", SOLIS + "household_load_power")
 CAPACITY = "number.energy_planner_battery_capacity"
 # Daily energy counters (total_increasing, their statistics give kWh per day)
 BOUGHT, SOLD = SITE["bought"], SITE["sold"]
-PV_DAY = SOLIS + "pv_today_energy_generation"
-LOAD_DAY = SOLIS + "today_energy_consumption"
+PV_DAY = SITE.get("pv_day", SOLIS + "pv_today_energy_generation")
+LOAD_DAY = SITE.get("load_day", SOLIS + "today_energy_consumption")
+# False: savings per day only (no month or total sums, no Månader view)
+TOTALS = SITE.get("totals", True)
 # The savings package: kr since the sensors exist (history imported), and meters
 COST, SAVING = "sensor.elkostnad", "sensor.elbesparing"
+# The part of SAVING the panels alone would give (no battery); the battery's is the rest
+SOLAR_SAVING = "sensor.elbesparing_sol"
 
 LOW, HIGH, EST, PLANNED = "#2dd4bf", "#ff8a3d", "#8a94a6", "#9aa4b2"
 SOLAR, BATTERY = "#ffa04d", "#22c7e8"
@@ -239,8 +286,10 @@ STATE_MODES = {"charge": "charge", "pause": "hold", "discharge": "self_use", "se
                "sell-excess": "sell_excess", "discard-excess": "discard_excess"}
 NO_PLAN = (EST, "Ingen plan")
 
-# Grid fees, öre/kWh incl. VAT, at the local hour h
-FEE_JS = f"const fee = (ms) => {{ const h = new Date(ms).getHours(); return {SITE['fee_js']}; }};"
+# Grid fees, öre/kWh incl. VAT, at the local hour h and year y; `spot` (öre/kWh incl. VAT) for
+# fees that are a share of it. fee_jinja sees `spot`, `h` and now()
+FEE_JS = ("const fee = (ms, spot) => { const d = new Date(ms); const h = d.getHours();"
+          f" const y = d.getFullYear(); return {SITE['fee_js']}; }};")
 
 # Published prices (Nord Pool, today and tomorrow) then the plan's estimated ones,
 # total öre/kWh incl. VAT, energy tax and transfer fee: [[ms, öre, estimated]]
@@ -254,7 +303,7 @@ const last = pub.length ? pub[pub.length - 1][0] : 0;
 const plan = hass.states['{PLAN}'].attributes;
 const est = (plan.starts || []).map((s, i) => [new Date(s).getTime(), plan.prices[i], (plan.estimated || [])[i]])
   .filter((p) => p[0] > last && p[2]);
-const all = [...pub, ...est].map((p) => [p[0], Math.round((p[1] + fee(p[0])) * 10) / 10, p[2]]);
+const all = [...pub, ...est].map((p) => [p[0], Math.round((p[1] + fee(p[0], p[1])) * 10) / 10, p[2]]);
 """
 )
 
@@ -509,11 +558,13 @@ return pts;
 
 
 NOW_MD = """{%- set h = now().hour -%}
-{%- set p = states('""" + NORDPOOL + """') | float(0) * """ + str(SCALE) + """ + """ + SITE["fee_jinja"] + """ -%}
+{%- set spot = states('""" + NORDPOOL + """') | float(0) * """ + str(SCALE) + """ -%}
+{%- set p = spot + """ + SITE["fee_jinja"] + """ -%}
 {%- set ns = namespace(sum=0, n=0) -%}
 {%- for r in state_attr('""" + NORDPOOL + """', 'raw_today') or [] -%}
   {%- set h = as_datetime(r.start).hour -%}
-  {%- set ns.sum = ns.sum + r.value * """ + str(SCALE) + """ + """ + SITE["fee_jinja"] + """ -%}
+  {%- set spot = r.value * """ + str(SCALE) + """ -%}
+  {%- set ns.sum = ns.sum + spot + """ + SITE["fee_jinja"] + """ -%}
   {%- set ns.n = ns.n + 1 -%}
 {%- endfor -%}
 {%- set avg = ns.sum / ns.n if ns.n else 0 -%}
@@ -563,11 +614,11 @@ SAVE_MD = """{%- macro kr(entity) -%}{{ '{:,.0f}'.format(states(entity) | float(
 
 Betalat {{ kr('sensor.elkostnad_idag') }} kr, utan sol och batteri {{ kr('sensor.elkostnad_utan_sol_och_batteri_idag') }} kr
 
-| Denna månad | """ + SITE["since"] + """ |
+""" + ("""| Denna månad | """ + SITE["since"] + """ |
 |:--|:--|
 | **{{ kr('sensor.elbesparing_manad') }} kr** | **{{ kr('sensor.elbesparing_totalt') }} kr** |
 
-<small>""" + SITE["note"] + """</small>"""
+""" if TOTALS else "") + """<small>""" + SITE["note"] + """</small>"""
 
 MD_STYLE = {
     ".": "ha-card { border-radius: 20px; border: none; padding: 4px 4px 8px; }",
@@ -679,7 +730,7 @@ def history_stack(span, period, xformat):
     return {"type": "vertical-stack", "cards": cards}
 
 
-FLOW = {
+FLOW = None if "flow" not in SITE else {
     "type": "custom:sunsynk-power-flow-card",
     "cardstyle": "compact",
     "show_solar": True,
@@ -701,8 +752,9 @@ FLOW = {
 
 
 # The history views ("Utfall", "Månader"): what was done and what it came to, from the recorder.
-# Bought / sold kWh per hour (the meters' statistics) priced at the Nord Pool sensor's
-# last price in the hour (its statistics keep no mean) plus the fees; the savings package
+# Bought / sold kWh per hour (the meters' statistics; 5-minute ones for the hour in progress)
+# priced at the Nord Pool sensor's last price in the hour (its statistics keep no mean) plus the
+# fees; the savings package
 # prices per minute, so the net of the two can differ a little.
 # shortcut: hours without the Nord Pool sensor's statistics are not priced (the SE4 homes
 # lose some, see docs/battery-plan.md); add bought cost / sold income sensors if that matters.
@@ -732,10 +784,19 @@ const period = (kind, back) => {{
     : new Date(from.getFullYear(), from.getMonth() + 1, 1);
   return [from.getTime(), Math.min(to.getTime(), n.getTime())];
 }};
-const hourly = (from, to) => memo('s' + from + '-' + to, () => hass.callWS({{
-  type: 'recorder/statistics_during_period', period: 'hour', types: ['change', 'state'],
+const stats = (period, from, to) => hass.callWS({{
+  type: 'recorder/statistics_during_period', period, types: ['change', 'state'],
   start_time: new Date(from).toISOString(), end_time: new Date(to).toISOString(),
-  statistic_ids: ['{BOUGHT}', '{SOLD}', '{NORDPOOL}', '{SAVING}', '{WITHOUT}']}}));
+  statistic_ids: ['{BOUGHT}', '{SOLD}', '{NORDPOOL}', '{SAVING}', '{SOLAR_SAVING}', '{WITHOUT}']}});
+// Whole hours from the hourly statistics, the hour in progress from the 5-minute ones (an hour's
+// statistics only exist once it is over, so today would otherwise lag the live meters by it)
+const hourly = (from, to) => memo('s' + from + '-' + to, async () => {{
+  const cut = Math.max(from, Math.floor(to / 3600000) * 3600000);
+  const [r, now] = await Promise.all([cut > from ? stats('hour', from, cut) : {{}},
+                                      cut < to ? stats('5minute', cut, to) : {{}}]);
+  for (const [id, rows] of Object.entries(now)) r[id] = (r[id] || []).concat(rows);
+  return r;
+}});
 // Sums over the hours of [from, to), split by period start (day or month): Map start -> totals
 const totals = async (from, to, key) => {{
   const r = await hourly(from, to);
@@ -743,13 +804,13 @@ const totals = async (from, to, key) => {{
   const out = new Map();
   const add = (x, f) => {{
     const k = key(x.start);
-    const t = out.get(k) || {{bought: 0, sold: 0, cost: 0, income: 0, saved: 0, without: 0, unpriced: 0, area: 0, hours: 0}};
+    const t = out.get(k) || {{bought: 0, sold: 0, cost: 0, income: 0, saved: 0, solar: 0, without: 0, unpriced: 0, area: 0, hours: 0}};
     f(t, x.change || 0, spot.get(x.start));
     out.set(k, t);
   }};
   for (const x of r['{BOUGHT}'] || []) add(x, (t, kwh, p) => {{
     t.bought += kwh;
-    if (p == null) t.unpriced += kwh; else t.cost += kwh * (p + fee(x.start)) / 100;
+    if (p == null) t.unpriced += kwh; else t.cost += kwh * (p + fee(x.start, p)) / 100;
   }});
   for (const x of r['{SOLD}'] || []) add(x, (t, kwh, p) => {{
     t.sold += kwh;
@@ -757,12 +818,16 @@ const totals = async (from, to, key) => {{
   }});
   for (const x of r['{SAVING}'] || []) add(x, (t, kr) => {{ t.saved += kr; }});
   for (const x of r['{WITHOUT}'] || []) add(x, (t, kr) => {{ t.without += kr; }});
+  // shortcut: hours before the solar sensor existed count as 0 (all battery); import its history if that matters
+  for (const x of r['{SOLAR_SAVING}'] || []) add(x, (t, kr) => {{ t.solar += kr; }});
   // The area's plain mean: what an even load (a monthly price contract) pays, with the same fees
-  for (const [ms, p] of spot) add({{start: ms}}, (t) => {{ t.area += p + fee(ms); t.hours += 1; }});
+  // Hour starts only: the hour in progress also has a 5-minute row every 5 minutes
+  for (const [ms, p] of spot) if (ms % 3600000 === 0) add({{start: ms}}, (t) => {{ t.area += p + fee(ms, p); t.hours += 1; }});
   return out;
 }};
 const monthStart = (ms) => {{ const d = new Date(ms); return new Date(d.getFullYear(), d.getMonth(), 1).getTime(); }};
-const value = (t, field) => field === 'area' ? (t.hours ? t.area / t.hours : null) : field === 'avg' ? (t.bought - t.unpriced > 0 ? t.cost / (t.bought - t.unpriced) * 100 : null) : t[field];
+const share = (part, t) => t.saved > 0 ? part / t.saved * 100 : null;
+const value = (t, field) => field === 'battery' ? t.saved - t.solar : field === 'solar_share' ? share(t.solar, t) : field === 'battery_share' ? share(t.saved - t.solar, t) : field === 'area' ? (t.hours ? t.area / t.hours : null) : field === 'avg' ? (t.bought - t.unpriced > 0 ? t.cost / (t.bought - t.unpriced) * 100 : null) : t[field];
 """
 
 
@@ -777,6 +842,9 @@ ICONS = {
                          ' stroke-linecap="round" fill="none"/><path d="M2.5 13l2.5-6 2.5 6zM16.5 13l2.5-6'
                          ' 2.5 6z" stroke="#0b0f14" stroke-width="1.5" stroke-linejoin="round"'
                          ' fill="none"/>'),
+    "battery": ("#22c7e8", '<rect x="3" y="7" width="16" height="10" rx="2" fill="none" stroke="#0b0f14"'
+                           ' stroke-width="2"/><rect x="20" y="10" width="2" height="4" rx="1"/>'
+                           '<rect x="6" y="10" width="7" height="4" rx="1"/>'),
     "coin": ("#a7f3d0", '<circle cx="12" cy="12" r="8" fill="none" stroke="#0b0f14" stroke-width="2"/>'
                         '<path d="M12 7v10M9.5 9.5c0-1 1-1.5 2.5-1.5s2.5.6 2.5 1.6-1 1.4-2.5 1.6-2.5.6-2.5'
                         ' 1.7 1 1.6 2.5 1.6 2.5-.5 2.5-1.5" stroke="#0b0f14" stroke-width="1.6"'
@@ -843,6 +911,10 @@ def summary_card(kind, back):
                     ("area", f"Medelpris i {AREA}:", "öre/kWh", 1)),
         tibber_card(kind, back, "Sparat med sol och batteri", "coin", ("saved", "", "kr", 0),
                     ("without", "Utan dem:", "kr", 0)),
+        tibber_card(kind, back, "Varav solen", "sun", ("solar", "", "kr", 0),
+                    ("solar_share", "Andel:", "%", 0)),
+        tibber_card(kind, back, "Varav batteriet", "battery", ("battery", "", "kr", 0),
+                    ("battery_share", "Andel:", "%", 0)),
     ]}
 
 def months_chart():
@@ -896,7 +968,7 @@ const pts = [];
 for (let q = start.getTime(); q < to; q += 900000) {{
   const p = parseFloat(at(h['{NORDPOOL}'], q));
   const g = groups[states[at(h['{ACTION}'], q)]] || 'none';
-  pts.push([q, isNaN(p) ? null : Math.round((p * {SCALE} + fee(q)) * 10) / 10, g]);
+  pts.push([q, isNaN(p) ? null : Math.round((p * {SCALE} + fee(q, p * {SCALE})) * 10) / 10, g]);
 }}
 return pts.map((p, i) => [p[0], p[2] === '{key}' || (i > 0 && pts[i - 1][2] === '{key}') ? p[1] : null]);
 """
@@ -931,7 +1003,7 @@ def savings():
         md_card(SAVE_MD),
         tabs([("Vecka", history_stack("7d", "day", "ddd")),
               ("Månad", history_stack("30d", "day", "d")),
-              ("År", history_stack("365d", "month", "MMM"))]),
+              *([("År", history_stack("365d", "month", "MMM"))] if TOTALS else [])]),
     ]}
 
 
@@ -976,7 +1048,10 @@ def history_views():
          " för köpt el per timme, Tjänat för såld el.</small>", "card_mod": card_mod()},
     ]}
     view = {"type": "sections", "max_columns": 3, "dense_section_placement": True}
-    return [{"title": "Utfall", "path": "utfall", "icon": "mdi:history", **view, "sections": [done]},
+    utfall = {"title": "Utfall", "path": "utfall", "icon": "mdi:history", **view, "sections": [done]}
+    if not TOTALS:
+        return [utfall]
+    return [utfall,
             {"title": "Månader", "path": "manader", "icon": "mdi:calendar-month", **view,
              "sections": [months, savings()]}]
 
@@ -1012,7 +1087,7 @@ def config():
     return {"title": "Elpris", "views": [{
         "title": "Elpris", "path": "elpris", "icon": "mdi:flash", "type": "sections",
         "max_columns": 3, "dense_section_placement": True,
-        "sections": [price_section, savings_section, home_section, battery_section],
+        "sections": [price_section, savings_section, *([home_section] if FLOW else []), battery_section],
     }, *history_views()]}
 
 
@@ -1040,17 +1115,29 @@ def package():
                          " and has_value('sensor.elkostnad_utan_sol_och_batteri_per_timme') }}",
          "state": "{{ (states('sensor.elkostnad_utan_sol_och_batteri_per_timme') | float"
                   " - states('sensor.elkostnad_per_timme') | float) | round(4) }}"},
+        # Solar without a battery: the load it covers saves the buy price, the surplus is sold;
+        # the battery's saving is the rest of elbesparing (solar it stores costs it the sell price)
+        {"name": "Elbesparing sol per timme", "unique_id": "elpris_saving_solar_rate", **rate,
+         "availability": f"{{{{ has_value('{NORDPOOL}') and has_value('{PV}') and has_value('{LOAD}') }}}}",
+         "state": price + f"{{% set sell = spot / 1.25 + {SITE['sell_jinja']} %}}\n"
+                  f"{{% set pv = [states('{PV}') | float / 1000, 0] | max %}}\n"
+                  f"{{% set used = [pv, states('{LOAD}') | float / 1000] | min %}}\n"
+                  "{{ ((used * buy + (pv - used) * sell) / 100) | round(4) }}\n"},
     ]
     sums = [("Elkostnad", "elpris_cost", "sensor.elkostnad_per_timme"),
             ("Elkostnad utan sol och batteri", "elpris_cost_without_system",
              "sensor.elkostnad_utan_sol_och_batteri_per_timme"),
-            ("Elbesparing", "elpris_saving", "sensor.elbesparing_per_timme")]
+            ("Elbesparing", "elpris_saving", "sensor.elbesparing_per_timme"),
+            ("Elbesparing sol", "elpris_saving_solar", "sensor.elbesparing_sol_per_timme")]
+    templates += SITE.get("package_templates", [])
+    sums += SITE.get("package_integrations", [])
     meter = {"net_consumption": True, "periodically_resetting": False}
     return {
         "template": [{"sensor": templates}],
         "sensor": [{"platform": "integration", "name": name, "unique_id": uid, "source": source,
-                    "unit_time": "h", "method": "left", "round": 3, "max_sub_interval": {"minutes": 1}}
-                   for name, uid, source in sums],
+                    "unit_time": "h", "method": "left", "round": 3, "max_sub_interval": {"minutes": 1},
+                    **(extra[0] if extra else {})}
+                   for name, uid, source, *extra in sums],
         "utility_meter": {
             "elbesparing_idag": {"source": SAVING, "cycle": "daily", **meter},
             "elbesparing_manad": {"source": SAVING, "cycle": "monthly", **meter},
@@ -1101,22 +1188,23 @@ async def push(cfg):
                                 "title": f"Elpris ({COLORS})" if TRIAL else "Elpris", "icon": "mdi:flash", "show_in_sidebar": True,
                                 "require_admin": False, "mode": "storage"})
             print("create", await ws.receive_json())
-        await ws.send_json({"id": 3, "type": "input_number/list"})
-        helpers = [h["id"] for h in (await ws.receive_json())["result"]]
-        if MONTH_BACK.split(".")[1] not in helpers:
-            await ws.send_json({"id": 4, "type": "input_number/create", "name": "Elpris månad", "min": 0,
-                                "max": 35, "step": 1, "mode": "box", "icon": "mdi:calendar-month"})
-            print("helper", await ws.receive_json())
-        # Back to this month every night: the helper is shared by everyone viewing
-        reset = {"id": "elpris_manad_reset", "alias": "Elpris: visa denna månad",
-                 "description": "Generated by build_elpris_dashboard.py: Månader shows this month again.",
-                 "triggers": [{"trigger": "time", "at": "03:00:00"}],
-                 "actions": [{"action": "input_number.set_value", "target": {"entity_id": MONTH_BACK},
-                              "data": {"value": 0}}],
-                 "mode": "single"}
-        async with s.post(f"{url}/api/config/automation/config/{reset['id']}", json=reset,
-                          headers={"Authorization": f"Bearer {token}"}) as r:
-            print("reset automation", r.status, await r.text())
+        if TOTALS:  # the Månader view's month stepper
+            await ws.send_json({"id": 3, "type": "input_number/list"})
+            helpers = [h["id"] for h in (await ws.receive_json())["result"]]
+            if MONTH_BACK.split(".")[1] not in helpers:
+                await ws.send_json({"id": 4, "type": "input_number/create", "name": "Elpris månad", "min": 0,
+                                    "max": 35, "step": 1, "mode": "box", "icon": "mdi:calendar-month"})
+                print("helper", await ws.receive_json())
+            # Back to this month every night: the helper is shared by everyone viewing
+            reset = {"id": "elpris_manad_reset", "alias": "Elpris: visa denna månad",
+                     "description": "Generated by build_elpris_dashboard.py: Månader shows this month again.",
+                     "triggers": [{"trigger": "time", "at": "03:00:00"}],
+                     "actions": [{"action": "input_number.set_value", "target": {"entity_id": MONTH_BACK},
+                                  "data": {"value": 0}}],
+                     "mode": "single"}
+            async with s.post(f"{url}/api/config/automation/config/{reset['id']}", json=reset,
+                              headers={"Authorization": f"Bearer {token}"}) as r:
+                print("reset automation", r.status, await r.text())
         await ws.send_json({"id": 5, "type": "lovelace/config/save", "url_path": DASHBOARD,
                             "config": cfg})
         print("save", await ws.receive_json())
