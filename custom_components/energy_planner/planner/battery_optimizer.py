@@ -93,6 +93,11 @@ TARGET_STEP_KW = 0.5
 # The target search first tries levels this far apart, then TARGET_STEP_KW around
 # the best (see `_candidate_levels`)
 COARSE_STEP_KW = 2.0
+# kW an hour's import is planned below its power charge target: the actual import
+# overshoots the plan a little (load between the inverter's updates, lagging
+# statistics), and each overshoot would be next plan's paid peak, so the peak would
+# creep up over the month. Not for export: the battery's selling is exact
+PEAK_MARGIN_KW = 0.05
 # SEK per kWh above the household's import limit: higher than any price, so it is
 # only broken when the battery cannot cover the load
 LIMIT_PENALTY = 20.0
@@ -700,12 +705,22 @@ def _hourly(starts: Sequence[dt.datetime], kwh: Sequence[float]):
     return hourly
 
 
-def _month_share(starts: Sequence[dt.datetime], first: dt.datetime) -> float:
-    """Return the share of the month's remaining hours that the plan covers."""
+def _month_share(
+    starts: Sequence[dt.datetime], first: dt.datetime, days: float | None = None
+) -> float:
+    """Return the share of a raised peak's cost the plan pays.
+
+    The plan's hours in the month over the month's remaining hours: the peak is free
+    for the rest of the month, so the plan pays for its part of it. With `days`, over
+    at most that many days (never more than the month has): a peak raised for a
+    one-off gain early in the month is not used again for weeks, so it has to pay
+    for itself sooner.
+    """
     if first.month == 12:
         month_end = first.replace(year=first.year + 1, month=1, day=1, hour=0, minute=0)
     else:
         month_end = first.replace(month=first.month + 1, day=1, hour=0, minute=0)
+    month_start = first.replace(day=1, hour=0, minute=0)
     covered = sum(
         QUARTER_HOURS for s in starts if (s.year, s.month) == (first.year, first.month)
     )
@@ -714,6 +729,9 @@ def _month_share(starts: Sequence[dt.datetime], first: dt.datetime) -> float:
     remaining = (
         month_end.astimezone(dt.UTC) - first.astimezone(dt.UTC)
     ).total_seconds() / 3600
+    if days is not None:
+        month_days = (month_end.date() - month_start.date()).days
+        remaining = min(remaining, min(days, month_days) * 24)
     return min(1.0, covered / remaining) if remaining > 0 else 1.0
 
 
@@ -769,13 +787,16 @@ def optimize(
     vehicle: Vehicle | None = None,
     export_history: Mapping[dt.datetime, float] | None = None,
     full_charge: FullCharge | None = None,
+    peak_days: float | None = None,
 ) -> Plan:
     """Return the cheapest plan.
 
     `starts` are local quarter starts; `prices` spot SEK/MWh excl. VAT; `load` and `pv`
     kWh per quarter; `history` the hourly mean grid import (kW, keyed by hour start in
     UTC, so the two hours when DST ends stay apart) so far this month, which sets the
-    peaks already paid for; `forced` a mode per quarter that must be used (None: free),
+    peaks already paid for; it may hold the hour the plan starts in, imported so far
+    (the plan's quarters of that hour then add to it and share what is left of each
+    target); `forced` a mode per quarter that must be used (None: free),
     `forced_soc` its target SOC (kWh: a forced `charge` charges up to it and then holds,
     a forced `sell` sells down to it and then runs self-use; None: none); `current_mode`
     the mode the battery runs now, so a recalculated plan only changes it when it pays;
@@ -783,7 +804,9 @@ def optimize(
     heat pump); `probe_kwh` the extra load per quarter that `Plan.marginal` prices;
     `vehicle` a car to charge in the same plan (see `Vehicle` and `_optimize`);
     `export_history` the hourly mean grid export so far this month, like `history`,
-    for the export power charges; `full_charge` a full charge that is due.
+    for the export power charges; `full_charge` a full charge that is due;
+    `peak_days` the days a raised power charge peak must pay for itself over (None:
+    the rest of the month, see `_month_share`).
     """
     # Keyed by the hour in UTC (see _hourly); local time for the tariff's periods
     history = {hour_start(h): kw for h, kw in (history or {}).items()}
@@ -848,6 +871,25 @@ def optimize(
         for hour in (*history, *export_history, *map(hour_start, starts))
     }
 
+    # Quarters per hour in the plan: the first hour may have started before it
+    hour_of = [hour_start(s) for s in starts]
+    quarters_in = {hour: hour_of.count(hour) for hour in set(hour_of)}
+
+    def budget(level: float, index: int, export: bool) -> float:
+        """Return the kWh quarter `index` may import (export) to keep `level`.
+
+        An hour's mean is its energy: the quarters share the level's kWh (less
+        `PEAK_MARGIN_KW` for import), minus what the hour imported (exported) before
+        the plan.
+        """
+        hour = hour_of[index]
+        flow = export_history if export else history
+        kwh = max(
+            level - (0.0 if export else PEAK_MARGIN_KW) - flow.get(hour, 0.0), 0.0
+        )
+        # In the history: the hour started before the plan (also with 0 kWh so far)
+        return kwh / quarters_in[hour] if hour in flow else kwh * QUARTER_HOURS
+
     # The power charges in the horizon, per month, and the peak already reached
     charges: dict[str, tuple[int, PowerCharge, float]] = {}
     shares: dict[str, float] = {}
@@ -866,7 +908,7 @@ def optimize(
                         == (start.year, start.month)
                     ]
                     charges[key] = (index, charge, charged_peak(charge, month))
-                    shares[key] = _month_share(starts, start)
+                    shares[key] = _month_share(starts, start, peak_days)
                 keys.append(key)
         quarter_keys.append(keys)
 
@@ -878,14 +920,30 @@ def optimize(
         for index, keys in enumerate(quarter_keys):
             imported = [k for k in keys if not charges[k][1].export]
             peak_levels.append(
-                min([*(levels[k] for k in imported), *fuse], default=None)
+                min(
+                    [
+                        *(
+                            budget(levels[k], index, False) / QUARTER_HOURS
+                            for k in imported
+                        ),
+                        *fuse,
+                    ],
+                    default=None,
+                )
             )
             level_caps.append(
-                min((levels[k] * QUARTER_HOURS for k in imported), default=math.inf)
+                min(
+                    (budget(levels[k], index, False) for k in imported),
+                    default=math.inf,
+                )
             )
             export_caps.append(
                 min(
-                    (levels[k] * QUARTER_HOURS for k in keys if charges[k][1].export),
+                    (
+                        budget(levels[k], index, True)
+                        for k in keys
+                        if charges[k][1].export
+                    ),
                     default=math.inf,
                 )
             )
@@ -899,7 +957,7 @@ def optimize(
             caps.append(
                 [
                     (
-                        levels[k] * QUARTER_HOURS,
+                        budget(levels[k], index, charges[k][1].export),
                         charges[k][1].kr_per_kw * shares[k] / charges[k][1].peaks,
                         charges[k][1].export,
                     )
@@ -939,8 +997,14 @@ def optimize(
         wear = sum(
             max(a - b, 0.0) * battery.wear_cost for a, b in pairwise([first, *socs])
         )
-        combined = {**history, **_hourly(starts, imports)}
-        combined_export = {**export_history, **_hourly(starts, exports)}
+        # Added: the first hour's import before the plan is in the history
+        combined, combined_export = dict(history), dict(export_history)
+        for flow, planned in (
+            (combined, _hourly(starts, imports)),
+            (combined_export, _hourly(starts, exports)),
+        ):
+            for hour, kwh in planned.items():
+                flow[hour] = flow.get(hour, 0.0) + kwh
         power = amortized = 0.0
         peaks = {}
         for key, (index, charge, before) in charges.items():
@@ -1021,4 +1085,38 @@ def optimize(
         # Only for the chosen targets: the probe slows each run down
         inputs = dataclasses.replace(inputs, probe_kwh=probe_kwh)
         best = run(levels)
+    _tighten_targets(best, starts, quarter_keys, charges, history)
     return best
+
+
+def _tighten_targets(
+    best: Plan,
+    starts: Sequence[dt.datetime],
+    quarter_keys: Sequence[Sequence[str]],
+    charges: Mapping[str, tuple[int, PowerCharge, float]],
+    history: Mapping[dt.datetime, float],
+) -> None:
+    """Lower the plan's published targets to what its hours leave (in place).
+
+    The search caps each quarter at its level, but only the hour's planned mean is
+    paid: a level raised at no cost would let grid charging use it. So each
+    quarter's target is at most its planned import plus what the hour's budget
+    (the planned peak, or the hour's planned mean if higher) leaves of the hour's
+    plan. Only the published targets change, not the plan.
+    """
+    planned = _hourly(starts, best.grid_import)
+    for index, keys in enumerate(quarter_keys):
+        hour = hour_start(starts[index])
+        before = history.get(hour, 0.0)
+        for key in keys:
+            if charges[key][1].export:
+                continue
+            budget_kwh = (
+                max(best.peaks[key][1] - PEAK_MARGIN_KW, before + planned[hour])
+                - before
+            )
+            slack = max(budget_kwh - planned[hour], 0.0)
+            cap = (best.grid_import[index] + slack) / QUARTER_HOURS
+            for series in (best.targets, best.peak_levels):
+                if (value := series[index]) is not None:
+                    series[index] = min(value, cap)

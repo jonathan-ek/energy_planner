@@ -3,6 +3,7 @@
 import dataclasses
 import datetime as dt
 import importlib
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -150,6 +151,136 @@ class TestPowerCharge:
             self.night_charge,
         )
         assert peak(charged.grid_import, 0, 6) < peak(cheap.grid_import, 0, 6)
+
+    def test_a_plan_started_mid_hour_counts_the_hour_so_far(self):
+        """Test that the hour's import before the plan counts toward its peak.
+
+        05:00-05:45 imported 4.5 kWh of a 5 kW peak: the last quarter may import
+        0.5 kWh less the margin, not a quarter of 5 kW (2026-11-22: the hour reached
+        6.2 kW).
+        """
+        last_day = [s.replace(day=31) for s in STARTS]
+        hour = last_day[20].astimezone(dt.UTC)
+        plan = opt.optimize(
+            last_day[23:],
+            prices_by_hour(100, 2000, 2000)[23:],
+            LOAD[23:],
+            NO_PV[23:],
+            battery(),
+            self.night_charge,
+            history={dt.datetime(2026, 1, 2, 3, tzinfo=TZ): 5.0, hour: 4.5},
+        )
+        left = 0.5 - opt.PEAK_MARGIN_KW
+        assert plan.grid_import[0] == pytest.approx(left)
+        assert plan.targets[0] == pytest.approx(left / 0.25)
+        assert plan.power_cost == pytest.approx(0.0)
+        # Nothing imported so far: the last quarter may take the whole hour's level
+        # (here up to the battery's charging power and the load)
+        idle = opt.optimize(
+            last_day[23:],
+            prices_by_hour(100, 2000, 2000)[23:],
+            LOAD[23:],
+            NO_PV[23:],
+            battery(),
+            self.night_charge,
+            history={dt.datetime(2026, 1, 2, 3, tzinfo=TZ): 5.0, hour: 0.0},
+        )
+        assert idle.grid_import[0] == pytest.approx(2.75)
+        assert idle.power_cost == pytest.approx(0.0)
+
+    def assert_targets_keep_the_budget(self, plan, starts, history):
+        """Assert each charged quarter's target plus the hour's other import fits."""
+        ((_, after),) = plan.peaks.values()
+        hourly: dict[dt.datetime, list[int]] = {}
+        for index, start in enumerate(starts):
+            hourly.setdefault(start.astimezone(dt.UTC).replace(minute=0), []).append(
+                index
+            )
+        for hour, indexes in hourly.items():
+            if not self.night_charge.power_charges[0].period.contains(
+                hour.astimezone(TZ)
+            ):
+                continue
+            before = history.get(hour, 0.0)
+            planned = sum(plan.grid_import[i] for i in indexes)
+            budget = max(after - opt.PEAK_MARGIN_KW, before + planned) - before
+            for i in indexes:
+                others = planned - plan.grid_import[i]
+                assert plan.targets[i] * 0.25 + others <= budget + 1e-9
+                assert plan.peak_levels[i] * 0.25 + others <= budget + 1e-9
+
+    def tightened(self, *args, **kwargs):
+        """Return the plan, asserting the tightening changed only the targets.
+
+        Against the same run without it: the plan itself is unchanged, and no
+        target is below its quarter's planned import or above the loose one.
+        """
+        with patch.object(opt, "_tighten_targets"):
+            loose = opt.optimize(*args, **kwargs)
+        plan = opt.optimize(*args, **kwargs)
+        for field in ("modes", "soc", "grid_import", "grid_export", "objective"):
+            assert getattr(plan, field) == getattr(loose, field)
+        for target, imported, before in zip(
+            plan.targets, plan.grid_import, loose.targets, strict=True
+        ):
+            if target is not None:
+                assert before is not None
+                assert imported / 0.25 - 1e-9 <= target <= before
+        return plan
+
+    def test_targets_keep_the_planned_hour(self):
+        """Test that the published targets do not exceed what the hours plan.
+
+        Change 3 of docs/specs/peak_guard.md: the search's level is per quarter, the
+        charge is on the hour's mean. A started hour's import counts, and quarters
+        without a power charge keep their target (the battery's grid charging plus
+        the load).
+        """
+        history = {dt.datetime(2026, 1, 2, 3, tzinfo=TZ): 5.0}
+        plan = self.tightened(
+            STARTS,
+            prices_by_hour(100, 2000, 2000),
+            LOAD,
+            NO_PV,
+            battery(),
+            self.night_charge,
+            history=history,
+        )
+        self.assert_targets_keep_the_budget(plan, STARTS, history)
+        assert set(plan.targets[6 * 4 :]) == {11.0}
+        assert set(plan.peak_levels[6 * 4 :]) == {None}
+        # A load spike (8 kW) raises the level to 9 kW at no cost, the hour stays at
+        # 4.7 kWh: the other quarters keep to the 5 kW peak (0.25 kWh to spare)
+        plan = self.tightened(
+            STARTS[:8],
+            [1000.0] * 8,
+            [0.9, 0.9, 0.9, 2.0, *[0.25] * 4],
+            NO_PV[:8],
+            battery(),
+            self.night_charge,
+            history=history,
+        )
+        self.assert_targets_keep_the_budget(plan, STARTS[:8], history)
+        assert plan.peaks["0:2026-01"] == (5.0, 5.0)
+        assert plan.targets[:4] == pytest.approx([4.6, 4.6, 4.6, 8.95])
+        assert plan.peak_levels[:3] == pytest.approx([4.6, 4.6, 4.6])
+        # Started at 05:30 with 4 kWh imported, flat prices (only the load): the
+        # rest of the hour has 0.95 kWh, 0.5 for the load, so 0.45 to spare (2.8 kW
+        # each); the level's even share of the 0.95 kWh is lower still
+        starts = STARTS[22:]
+        started = {**history, STARTS[20].astimezone(dt.UTC): 4.0}
+        plan = self.tightened(
+            starts,
+            [1000.0] * len(starts),
+            LOAD[22:],
+            NO_PV[22:],
+            battery(),
+            self.night_charge,
+            history=started,
+        )
+        self.assert_targets_keep_the_budget(plan, starts, started)
+        assert plan.grid_import[:2] == pytest.approx([0.25, 0.25])
+        assert plan.targets[:2] == pytest.approx([1.9, 1.9])
 
     def test_an_early_month_peak_is_spread(self):
         """Test that early in the month a higher peak pays off over the month."""
@@ -492,6 +623,43 @@ def test_month_share():
     assert opt._month_share(last, last[0]) == pytest.approx(1.0)
 
 
+def test_month_share_over_days():
+    """Test that a raised peak pays for itself over `days`, at most the month's."""
+    assert opt._month_share(STARTS, STARTS[0], 7) == pytest.approx(1 / 7)
+    # More days than remain: the rest of the month; more than the month has: no more
+    assert opt._month_share(STARTS, STARTS[0], 25) == pytest.approx(1 / 19)
+    assert opt._month_share(STARTS, STARTS[0], 400) == pytest.approx(1 / 19)
+    last = [s.replace(day=31) for s in STARTS]
+    assert opt._month_share(last, last[0], 7) == pytest.approx(1.0)
+
+
+def test_peak_days_avoid_a_one_off_peak():
+    """Test that a peak raised for a small gain early in the month needs `peak_days`.
+
+    One cheap quarter in the day period before the night: with the rest of the
+    month as payback the plan charges in it and raises the day peak, over 3 days
+    the 45 kr/kW are too much for the gain.
+    """
+    verken = tariff.tariff_from_dict(
+        tariff.TARIFF_PRESETS["tekniska_verken_alternativ"]
+    )
+    start = dt.datetime(2026, 11, 2, 22, 0, tzinfo=TZ)
+    starts = [start + dt.timedelta(minutes=15 * i) for i in range(12)]
+    # Free at 22:45, dear before and after; 2 kW of load throughout
+    prices = [1000.0] * 3 + [0.0] + [1000.0] * 8
+    battery = opt.Battery(
+        min_kwh=1.0, max_kwh=10.0, soc_kwh=1.0, max_grid_charge_kw=6.0, max_power_kw=6.0
+    )
+    plans = {
+        days: opt.optimize(
+            starts, prices, [0.5] * 12, [0.0] * 12, battery, verken, peak_days=days
+        )
+        for days in (None, 3)
+    }
+    assert plans[None].grid_import[3] > 1.5
+    assert plans[3].grid_import[3] == pytest.approx(0.5)
+
+
 def test_marginal_is_the_price_of_more_load():
     """Test what more load costs: the buy price, the lost export, or battery energy."""
     probe = 0.075
@@ -570,7 +738,7 @@ def test_peak_levels_ignore_the_import_limit():
     noon = STARTS.index(DAY.replace(hour=12))
     level = plan.peak_levels[noon]
     assert level is not None
-    assert level >= 3.0
+    assert level >= 3.0 - opt.PEAK_MARGIN_KW
     assert plan.targets[noon] == pytest.approx(0.5)
 
 

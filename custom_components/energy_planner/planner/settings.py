@@ -74,6 +74,9 @@ SETTINGS: dict[str, Setting] = {
         _number("network_cost", 0, replans=True),  # öre/kWh
         _number("network_compensation", 0, replans=True),  # öre/kWh
         _number("grid_import_limit", 0, replans=True),  # kW, 0: no limit
+        # Days a raised power charge peak has to pay for itself over (at most the
+        # month); 0: the rest of the month (battery_optimizer._month_share)
+        _number("power_charge_days", 7, replans=True),
         _number("grid_import_limit_start", 6, replans=True),
         _number("grid_import_limit_end", 23, replans=True),
         # Energy counter of the grid import (the HAN port); its hourly changes this
@@ -318,8 +321,8 @@ def fuse(config: Mapping[str, Any]) -> FuseSettings | None:
     )
 
 
-# Power units `reading` converts between
-_WATTS = {"W": 1.0, "kW": 1000.0}
+# Power and energy units `reading` converts between (W and kW, Wh and kWh)
+_WATTS = {"W": 1.0, "kW": 1000.0, "Wh": 1.0, "kWh": 1000.0}
 
 
 def reading(
@@ -332,8 +335,8 @@ def reading(
 ) -> float | None:
     """Return a sensor's value, None if not configured, missing, old or not a number.
 
-    `unit` ("W" or "kW") converts from the sensor's own power unit. With `max_age` a
-    value last reported longer ago than that before `now` is old.
+    `unit` ("W", "kW", "Wh" or "kWh") converts from the sensor's own unit. With
+    `max_age` a value last reported longer ago than that before `now` is old.
     """
     state = hass.states.get(entity_id) if entity_id else None
     if state is None:

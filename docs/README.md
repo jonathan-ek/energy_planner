@@ -7,7 +7,7 @@ Topic docs (`AGENTS.md` points agents to them):
 - [Battery plan](battery-plan.md)
 - [Heat pump](heat-pump.md)
 - [Car](car.md)
-- [Main fuse](main-fuse.md)
+- [Main fuse and peak guard](main-fuse.md)
 - [Comfort (work in progress)](comfort.md)
 - [The households and grid tariffs](households.md)
 

@@ -35,8 +35,8 @@
 | `heat_pump.py` | Pure heat pump economy: COP curve per outdoor temperature (`COP_CURVES`), district heating price per month (`DISTRICT_HEATING_PRESETS`), `cop_curve` (a model's), `evaluate` compares a kWh of heat from both, `action` (on/off now from a `Plan` or the economy now). See `docs/heat-pump.md` |
 | `ev.py` | Pure car charging: `is_plugged` (charger state), `need_from_history` (the largest charging night, noon to noon), `need_from_soc`, `ready_time` / `deadline_index` (the next working morning's ready time, or an earlier departure; `timeline.at_local`, and the plan's `Timeline`), `ev_action` (charge/wait now, from a `Plan`). See `docs/car.md` |
 | `settings.py` | Every config store key with its one default (`SETTINGS`; the config entities take their defaults from it), `get` / `number`, typed groups in domain units (`battery`, `car`, `heat_pump`, `fuse`; `car` and `fuse` are None when not set up), `replans` (the plan triggers, `replan_entity_ids`) and `reading` (a sensor's float value, None if not configured, unavailable or old) |
-| `fuse.py` | Pure main fuse guard: `limits` splits the room on the busiest phase between the car charger and the battery's grid charging, `smooth` (hysteresis for the devices). See `docs/main-fuse.md` |
-| `fuse_guard.py` | HA glue for `fuse.py`: live phase readings → `hass.data[DOMAIN]["fuse_guard"]`; whether room is kept for the car: from the published car action (`battery_plan.actions_now`), so the guard and `sensor.energy_planner_ev_action` agree, and the live charger state (for a car plugged in since, or with no actions, `ev.ev_action` now; none for a finished car) |
+| `fuse.py` | Pure main fuse and peak guard: `limits` splits the room on the busiest phase between the car charger and the battery's grid charging, `peak_budget` / `peak_limit` (what the hour may still import to keep the planned power charge peak), `smooth` (hysteresis for the devices). See `docs/main-fuse.md` |
+| `fuse_guard.py` | HA glue for `fuse.py`: live phase readings and the `grid_import_sensor` counter → `hass.data[DOMAIN]["fuse_guard"]` (the fuse part with a fuse, the peak part with an import power charge; `peak_hour` holds the counter at the hour's start, `peak_history` the month's hourly import, fetched once an hour); whether room is kept for the car: from the published car action (`battery_plan.actions_now`), so the guard and `sensor.energy_planner_ev_action` agree, and the live charger state (for a car plugged in since, or with no actions, `ev.ev_action` now; none for a finished car) |
 | `prices.py` | The prices' HA glue: `async_update_prices` (every plan run) fetches the published prices (`fetch_nordpool_data`), records each day's hourly prices, makes the estimate from the price history (recorder, Energy-Charts) and the wind forecast, and stores a `SpotPrices` (`published`, `estimated`) in `hass.data[DOMAIN]["prices"]`; `spot_at` (the published price at a moment), `nordpool_zone` (area and currency from the entity id). See `docs/battery-plan.md` |
 | `price_estimate.py` | Pure: tomorrow's prices before they are published (same-type days + a learned correction per hour, Swedish holidays). See `docs/battery-plan.md` |
 | `../comfort/schedule.py`, `../comfort/thermal.py` | WIP comfort control, not wired into HA yet. See `docs/comfort.md` |
@@ -115,7 +115,9 @@ out to whole quarters, kept in UTC. Where they overlap, the last added wins.
   bought energy: transfer fee + energy tax, ~63 here), `network_compensation` (öre/kWh
   received when selling, ~5 here),
   `forecast_weekend_reserve` (kWh, default 4), `forecast_reserve_start` /
-  `forecast_reserve_end` (h, default 18 / 22), `grid_import_limit` (kW hourly mean the
+  `forecast_reserve_end` (h, default 18 / 22), `power_charge_days` (days a raised
+  power charge peak pays for itself over, default 7, 0 = the rest of the month, see
+  `docs/battery-plan.md`), `grid_import_limit` (kW hourly mean the
   planner may import, 0 = off), `grid_import_limit_start` / `grid_import_limit_end`
   (h, default 6 / 23), `main_fuse` (A per phase, three phases, 0 = off) and
   `fuse_margin` (A, default 2; see `docs/main-fuse.md`), `ev_circuit_fuse` (A per
@@ -159,7 +161,8 @@ out to whole quarters, kept in UTC. Where they overlap, the last added wins.
   SOC is `SOC_DRIFT` (5) % from the plan (at most every 5 min). All go through
   `async_request_plan`. The action sensors are rewritten at second 0 of every minute
   (so a run that starts with a quarter is published on time, and the fuse guard is
-  updated right after from it), after every plan and when the manual slots,
+  updated right after from it; it also runs on every change of its sensors, at most
+  every 5 s, including `grid_import_sensor` for the peak guard without a fuse), after every plan and when the manual slots,
   `enabled` or the charger's state change.
 - **Entities** are passive views: `update()` reads from `hass.data`, setters write
   back and call `save`.

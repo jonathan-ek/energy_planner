@@ -1,4 +1,4 @@
-# Main fuse
+# Main fuse and peak guard
 
 The battery plan keeps each quarter's mean import below `main_fuse` × 3 × 230 V, as if
 the load were even over the phases. It is not: at the owner's parents (35 A, Oct
@@ -47,17 +47,79 @@ three-phase and balanced: the car charger's current and the battery's grid charg
   Room is kept for the car while it is plugged in, has not finished and its
   published action is `charge`; plugged in since the action was published (or
   without actions), the car action's rule decides now (`ev.ev_action`). A missing
-  phase, or a meter silent for 2 min, keeps the last result (any of its phase
-  sensors counts, since MQTT does not write an unchanged value).
-  `sensor.energy_planner_fuse_guard`: state the room (A), attributes `grid_limit_kw`,
-  `ev_current_a` (None without `ev_charger_current_number`), `phase_a`, `house_a`, `over_a`, `updated`.
-- `examples/battery/follow_battery_action.py` caps the import target at `grid_limit_kw` (a
-  guard older than 2 min is ignored) and its automation triggers on it;
-  `follow_ev_action_automation.yml` sets the charger's current and pauses at 0. Not
-  covered: `self_use` (the battery already covers the load) and manual time-of-use
-  charge slots without an import target. Peak shaving does not limit the S6-EH3P's
-  grid charging (see `docs/battery-plan.md`), so the cap only works with the script's
-  Remote Dispatch, which the parents' firmware lacks so far.
+  phase, or a meter silent for 2 min, keeps the last result for up to 2 min (any of
+  its phase sensors counts, since MQTT does not write an unchanged value).
+  `sensor.energy_planner_fuse_guard`: state the room (A, none without a fuse), attributes
+  `grid_limit_kw`, `ev_current_a` (None without `ev_charger_current_number`), `phase_a`,
+  `house_a`, `over_a`, `updated`, and the peak guard's below.
+- `examples/battery/follow_battery_action.py` limits the import to the lowest of the
+  import target and `grid_limit_kw` (a guard older than 2 min is ignored) and its automation triggers on it; `follow_ev_action_automation.yml` sets
+  the charger's current and pauses at 0. With Remote Dispatch: the plan's `charge`
+  and manual `charge` slots get it as `import_limit_watts` (a manual charge is
+  guarded too, the owner's choice, 2026-11-29) and, since `battery_charge` never
+  discharges, switch to `grid_import` at it (without grid charging, down to the
+  shutdown SOC) while the house is above it, as a hold does, so a surprise load is
+  covered from the battery; a `pause` without a target (or one
+  above `HOLD_IMPORT_MAX`) sends `grid_import` at it while the house is above it
+  (`SHAVE_MIN_POWER` of hysteresis, back to `battery_hold` once the battery covers
+  nothing, and not started at the shutdown SOC, where it would flip with
+  `battery_hold` every minute); the trickle charge below the shutdown SOC is capped at
+  the limit too. Without it the guard applies only where there is an import target
+  (peak shaving at the lower of the two): the peak shaving numbers are written to
+  flash and the guard's limit changes often, so a `pause` without a target keeps its
+  charge window at 0 A and a manual charge slot its charge window, both unguarded. Not covered: `self_use`/`discharge` (the battery
+  already covers the load). Peak shaving does not limit the S6-EH3P's grid charging
+  (see `docs/battery-plan.md`), so the cap only works with the script's Remote
+  Dispatch, which the parents' firmware lacks so far.
+
+## Peak guard
+
+The plan's import targets are only as good as its forecast: load it does not expect
+raises the month's power charge peak. On 2026-11-29 the sauna ran past the calendar's
+20:00, the plan expected 1.3 kW and published 9.66 kW, only the fuse guard limited the
+grid (8.9 kW) and the hour headed for a 9 kW day peak (about 125 kr) until a manual
+`discharge` slot. So the guard also holds the hour's import to the planned peak live
+(`fuse.peak_budget`, `fuse.peak_limit`), whenever the tariff has an import power
+charge, with or without a fuse:
+
+- Budget (`peak_budget_kw`, kWh for the hour): for the import power charges whose
+  period contains now, the plan's `planned_kw` (`Plan.peaks`, matched by its `charge`
+  index and month; at least the reached peak, the raised one where the plan raised
+  it), the lowest of them, less `PEAK_MARGIN_KW`. Without a plan covering now: the
+  month's reached peak from the hourly import statistics (fetched once an hour), and
+  that reached peak also when it is above the plan's (an old plan after a failed
+  replan). A charge with neither, no plan and no hour of this month in its period
+  known yet (the month's first hours, the statistics not fetched or failed, last
+  month's history just after the rollover), has no peak limit rather than 0.
+- Hour import so far (`hour_import_kwh`): the live `grid_import_sensor` counter (kWh or
+  Wh, read within 2 min; a list: the highest meter's import, since a lagging meter
+  under-counts, leaving out a meter below its start, i.e. reset) minus its value at the
+  hour's start (UTC). That value is the first reading in the hour when the last
+  hour's reading is under 2 min old; after a restart or a silent counter it is the
+  `state` of the 5-minute statistics row before the hour (the counter's last value
+  before it). Until it is known, or with the counter missing or silent, there is no
+  peak limit (the fuse part still works); a missing row (or a failed fetch) is fetched
+  again, at most once a minute. The fuse and peak parts run on their own: a missing
+  fuse reading keeps the fuse's last values for 2 min (`MAX_AGE`) while the peak part
+  goes on, after that the guard is peak-only (no `room_a`, no inverter meter offset;
+  `ev_current_a` keeps its last value with a charger, so a fuse pause stays 0, else
+  None), so an old fuse limit does not cap the battery, and an error
+  in either part leaves the other working.
+- `peak_limit_kw` = what is left of the budget / the hours left in the hour, but at
+  least a quarter (0 once over it): in the last quarter the limit is what is left x 4
+  kW, still safe (the rest of the hour at it imports less than what is left) but no
+  longer growing towards the hour's end (3600 kW at :59:59 before), which made homes
+  without dispatch write the peak shaving numbers every minute. `grid_limit_kw` = the
+  lower of it and the fuse's limit, shifted by the inverter meter's offset and
+  smoothed (`fuse.smooth`) as above, starting afresh at each hour so a tight hour's
+  near-0 limit does not need a minute to rise in the next. On 2026-11-29: 2.2
+  kWh by 20:15 of 6.16 leaves 5.3 kW for the rest of the hour.
+- Limits: in the last minutes the limit can swing to 0 after a heavy start (right
+  while the battery can cover). Charges on the mean of several peaks or one per day
+  are approximate (`planned_kw` is a mean, not a per-hour threshold); exact for
+  Tekniska verken. Export peaks are not guarded. Without a plan early in the month the
+  reached peak is low (but no limit before the period's first hour is known), so the
+  guard then holds the import near that low peak.
 - The parents: phases `sensor.l{1,2,3}_aktiv_effekt_uttag_momentan_effekt` /
   `_inmatning_` (HAN, kW), inverter `sensor.solis_s6_solis_ac_grid_port_power` (W,
   negative while charging) and `sensor.solis_s6_eh3p_grid_power_net` (W), car `sensor.garaget_current_phase_{1,2,3}`, setting

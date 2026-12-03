@@ -78,6 +78,8 @@ class PlanInputs:
     export_history: Mapping[dt.datetime, float] = dataclasses.field(
         default_factory=dict
     )
+    # Days a raised power charge peak pays for itself over, 0: the rest of the month
+    peak_days: float = 0.0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -244,6 +246,7 @@ def _peak_label(tariff: Tariff, key: str) -> dict[str, Any]:
     index, month = key.split(":")
     charge = tariff.power_charges[int(index)]
     label = {
+        "charge": int(index),  # in tariff.power_charges, for the peak guard
         "month": month,
         "hours": [charge.period.start_hour, charge.period.end_hour],
         "kr_per_kw": charge.kr_per_kw,
@@ -321,6 +324,7 @@ def build_plan(inputs: PlanInputs) -> Plan | None:
         current_mode=last.value_at(inputs.now, last.modes) if last else None,
         vehicle=car,
         full_charge=full_charge(inputs.battery, planned.local_end(len(planned) - 1)),
+        peak_days=inputs.peak_days or None,
     )
     heat = heat_pump_quarters(
         inputs.heat_pump, forecast.heat_pump_loss, starts, temperatures

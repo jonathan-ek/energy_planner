@@ -301,8 +301,9 @@ class EnergyPlannerFuseGuardSensor(SensorEntity):
     """Room on the busiest phase below the main fuse (A), and the limits to apply.
 
     Attributes: `grid_limit_kw` (the inverter's max usable grid power) and
-    `ev_current_a` (the charger's current), the currents per phase. No state without
-    a fuse or phase sensors. See planner/fuse.py.
+    `ev_current_a` (the charger's current), the currents per phase, and the peak
+    guard's `peak_limit_kw`, `peak_budget_kw` and `hour_import_kwh`. No state without
+    a fuse or phase sensors, no attributes without either guard. See planner/fuse.py.
     """
 
     _attr_has_entity_name = True
@@ -323,7 +324,7 @@ class EnergyPlannerFuseGuardSensor(SensorEntity):
     def native_value(self):
         """Return the room on the busiest phase (A, negative: over)."""
         guard = self._hass.data[DOMAIN].get("fuse_guard")
-        return guard["room_a"] if guard else None
+        return guard.get("room_a") if guard else None
 
     @property
     def extra_state_attributes(self):

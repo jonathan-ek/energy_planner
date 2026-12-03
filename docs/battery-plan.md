@@ -107,11 +107,67 @@ with it off, self-use. An inverter script follows the action sensor
   only counts when its meter has the hour before: after a gap (HA or the meter down)
   the first hour holds the whole gap's energy, so it is dropped, also with one meter
   (a meter that books a missed hour in the next while reporting 0 for it, as Tibber's,
-  still needs a second source). A coordinate search raises the targets in 0.5 kW steps while the cost drops.
+  still needs a second source). The hour the plan starts in has no hourly row yet:
+  its import so far comes from the 5-minute statistics up to the plan's first quarter
+  (same rules), and the plan's quarters of that hour share what is left of each
+  target. Without it every re-plan within an hour saw only the quarters left and
+  thought them free (2026-11-22: 3.75 → 4.75 → 7.25 → 9.75 kW over 06-07, which
+  reached 6.21 kW, about 110 kr on the month's day peak). Each hour's import is
+  planned `PEAK_MARGIN_KW` (0.05 kW) below its target, the published `peak_levels`
+  too (not export: the battery's selling is exact): an overshoot of the plan (load
+  between the inverter's updates, a lagging 5-minute row) would otherwise be the next
+  plan's paid peak, and the peak would creep up over the month (Nov 2026 held its
+  night level within 0.03 kW, so the margin is a guard, not a measured need). The
+  follow script rounds its grid limit down, so the margin survives. A coordinate search raises the targets in 0.5 kW steps while the cost drops.
+  The search caps each quarter at its level but only pays the hour's mean, so a level
+  can rise at no cost while the planned hours stay under the paid peak (2026-11-29:
+  7.66 kW in every day quarter against a 6.16 kW budget). So once on the chosen plan
+  each quarter's published target and `peak_levels` are cut to its planned import plus
+  what the hour's budget (the planned peak less the margin, or the hour's planned mean
+  if higher, less what the hour imported before the plan) leaves of the hour's plan;
+  modes, SOC, imports and cost are unchanged. The targets are not the only limit
+  either: the peak guard (`docs/main-fuse.md`) holds the hour to the planned peak live,
+  for load the forecast missed (without Remote Dispatch only where the action has a
+  target).
   `max_charge_current` is only the hardware limit; the target sets the charging speed.
-  Raising a peak is charged at the share of the month's remaining hours the plan
-  covers, because the peak is then free for the rest of the month (`_month_share`): a
-  higher peak is accepted early in the month, hardly at the end.
+  Raising a peak is charged at the share of the plan's hours in the month's remaining
+  hours, because the peak is then free for the rest of the month (`_month_share`): a
+  higher peak is accepted early in the month, hardly at the end. Since 2026-11 over at
+  most `power_charge_days` (default 7, never more than the month; 0: the rest of the
+  month): that the headroom pays for itself again every day holds for night charging,
+  not for a one-off gain. On 2026-11-08 the plan charged from 22:45, the last quarter of
+  the owner's day period, for about 0.5 kr cheaper energy and raised the day peak from
+  1.78 to 2.53 kW (about 34 kr at 45 kr/kW), seen as 5 % of that. Replay of the owner
+  (`scripts/replay.py`, Jan-Nov 10 2026, perfect forecast, power charges at full
+  price, the energy left at each month's end valued at the optimizer's end price), kr
+  against the rest of the month: 14 days +2, 10 days -6, 7 days -37, 5 days -43,
+  3 days +12; shorter windows trade power charges (5 days: -191, wear -39) for energy
+  (+209). With the planner's forecast and the sauna sessions planned (`--forecast
+  --plan-sauna`, hourly replans): 10 days -107, 7 days -98, 5 days -96, 3 days -17.
+  7 was chosen: within 10 kr of the best in both. With `battery_wear_cost` 0
+  (`--set battery_wear_cost=0`) the window matters more, as the plan charges from
+  the grid more freely: 14 days -163/-126 (perfect/forecast), 10 days -205/-196,
+  7 days -229/-204, 5 days -195/-210, 3 days -17/-161. Without the sauna planned the
+  replay's battery is often at the reserve when it starts, which sets 5-7 kW day
+  peaks the real battery covered (real import those hours 0-1.9 kW).
+- Replay: `scripts/replay.py` plans past days again with variants of `optimize`'s
+  keyword arguments (`--variant peak_days=none,7`; `--set key=value` overrides a setting), from a home's recorder (hourly
+  load, PV, SOC, voltage, the planner's number settings) and Nord Pool's data portal
+  (quarter prices, about 60 days back; older days use the price sensor's hourly
+  statistics, so the hour's last quarter). By default it plans daily at 13:00 with
+  the actual load and PV as the forecast. `--forecast` plans on the planner's own
+  forecast instead (`build_forecast` each day from the history before it and
+  Open-Meteo's day-before PV run), replans every hour with the actual SOC and peaks,
+  and runs each quarter's mode against the actual load and PV with the optimizer's
+  `_step` (charge and sell to the SOC at the end of their run, the reserve rule of
+  the action). `--plan-sauna` adds the sauna sessions found in the load history
+  (evening runs of at most 3 h, 3.5 kWh or more above the hour's 14-day median; the
+  owner had 32 in Jan-Nov 2026, mostly Sundays 16-20) as calendar planned loads with
+  their measured energy. Each month starts from the recorded SOC and runs in parallel; the
+  replayed peaks are charged at full price. Left out: the car, the heat pump
+  schedule, manual slots, the calendar (other than `--plan-sauna`), the full charge. Data is cached in
+  `.tmp/replay/`; the owner's recorder misses prices for much of Nov-Dec 2025, so
+  start in 2026.
 - Export power charges: a power charge with `export: true` (E.ON's production
   subscriptions above 43.5 kW: 7.80-13.80 kr/kW excl. VAT per month on the highest
   hourly export) gets an export target the same way, starting at the export peak
@@ -125,7 +181,8 @@ with it off, self-use. An inverter script follows the action sensor
   no mode discharges below it, a SOC below it (after a peak) is allowed, and the
   energy missing at the end is valued at the end price, so the plan refills it. The
   plan publishes `peak_levels` (the quarter's power charge level, kW, without the
-  household import limit, capped at the main fuse). When the live SOC is at or below the reserve, the action
+  household import limit, capped at the main fuse; what is left of the hour's level
+  per quarter, so late in an hour that imported little it is above the level). When the live SOC is at or below the reserve, the action
   turns the plan's `self_use`, `sell_excess` and `hold` into `hold` with that level as
   import target (`reserve: true`): the inverter's peak shaving only uses the reserve,
   down to the shutdown SOC, for import that would raise the power charge or trip the fuse; without a
@@ -189,12 +246,17 @@ with it off, self-use. An inverter script follows the action sensor
   S6-EH3P does not keep to the max grid power while charging (19 kW from the grid with
   it at 7.8 kW, Oct 2026), so with `DISPATCH = True` the script runs every mode
   through Solis Remote Dispatch instead (kept in RAM, not flash: `battery_charge` with
-  an import limit, `battery_discharge`, `hold` as `grid_import` without grid charging
+  an import limit (`grid_import` at it without grid charging while the house is above
+  it, since `battery_charge` never discharges), `battery_discharge`, `hold` as `grid_import` without grid charging
   (in daylight `battery_charge` without import, which never discharges: `grid_import`
   curtails the PV the house does not need after the target, so it runs only while the
   house is above the PV plus the target, until the battery stops discharging),
   `feed_in_priority` for `sell-excess`, `self_consumption` with export limit 0 for a
-  full battery in `discard-excess`; self-use without dispatch; repeated every minute
+  full battery in `discard-excess`; self-use without dispatch; below the shutdown SOC
+  in `pause` or `discharge` a `battery_charge` back up to it with the import capped
+  at the house + `TRICKLE_POWER` and the guard's limit (600 W, about 350 W into the battery; `power_watts`
+  alone let it take 9.6 kW), since a paused battery still drifts (Oscar 13 -> 6 % in
+  16 h, Nov 2026) and the inverter's own force charge at 5 % takes 1 kW; repeated every minute
   with a 3 min failsafe; needs register 34502 = 0xAA55). Tests and register map: `docs/solis_remote_dispatch_2026_10.md`.
   Without dispatch, `PEAK_SHAVING_CHARGE = False` charges in the time-of-use window at
   the action's current (the plan's energy over the run) instead of peak shaving, so

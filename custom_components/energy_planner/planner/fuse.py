@@ -28,15 +28,29 @@ from the live import per phase (`limits`):
    peak shaving covers the load from the battery, so the limit also shaves the
    house's peaks while the battery charges or holds.
 
+The peak guard (`peak_budget`, `peak_limit`) holds the hour's import to the power
+charge peak the plan allows: the plan's targets are only as good as its forecast,
+and load it does not expect (the sauna on later than the calendar said) would set a
+new peak. The hour's budget is the plan's planned peak for the charge whose period
+contains now, less `PEAK_MARGIN_KW`; what is left of it over the rest of the hour is
+the most the grid may give now. The inverter's grid limit is the lower of it and
+the fuse's.
+
 `smooth` steadies the values the devices get: a lower value is used at once (with
 a margin, so the next small rise does not write again), a higher one only once it
 is a step higher and the last change is `interval` old. The charger's current is
 a cloud setting, rate limited (`EV_RAISE_INTERVAL`).
 """
 
+from collections.abc import Iterable, Mapping
 import dataclasses
 import datetime as dt
 import math
+from typing import Any
+
+from .battery_optimizer import PEAK_MARGIN_KW
+from .tariff import Tariff, charged_peak
+from .timeline import hour_start
 
 VOLTAGE = 230.0
 # The lowest current a charger charges at (IEC 61851)
@@ -168,3 +182,61 @@ def smooth(
     if value >= last + step and now - changed >= interval:
         return value, now
     return previous
+
+
+def peak_budget(
+    tariff: Tariff,
+    now: dt.datetime,
+    peaks: Iterable[Mapping[str, Any]],
+    history: Mapping[dt.datetime, float] | None,
+) -> float | None:
+    """Return the kWh the hour of `now` may import, None without an import charge now.
+
+    Per import power charge whose period contains `now` (local): the plan's
+    `planned_kw` for it this month (`Plan.peaks`, matched by `charge` and `month`;
+    at least `reached_kw`, and the raised peak when the plan raised it), and the
+    month's reached peak from `history` (hourly kWh by UTC hour start, None: not
+    known), the higher of the two: an old plan (a failed replan) may predate a
+    higher peak. A charge with neither (no plan and no hour of this month in its
+    period known yet, e.g. right after the month's start) has no budget: 0 would
+    make the battery cover the whole house. The lowest of them, less
+    `PEAK_MARGIN_KW` as the plan keeps. Approximate for charges on the mean of
+    several peaks: their `planned_kw` is a mean, not a per-hour threshold.
+    """
+    month = f"{now.year}-{now.month:02d}"
+    peaks = list(peaks)
+    local = [
+        (hour.astimezone(now.tzinfo), kwh) for hour, kwh in (history or {}).items()
+    ]
+    this_month = [
+        (h, kwh) for h, kwh in local if (h.year, h.month) == (now.year, now.month)
+    ]
+    budgets = []
+    for index, charge in enumerate(tariff.power_charges):
+        if charge.export or not charge.period.contains(now):
+            continue
+        known = [
+            peak["planned_kw"]
+            for peak in peaks
+            if peak.get("charge") == index and peak.get("month") == month
+        ][:1]
+        if any(charge.period.contains(h) for h, _ in this_month):
+            known.append(charged_peak(charge, this_month))
+        if known:
+            budgets.append(max(known))
+    if not budgets:
+        return None
+    return max(min(budgets) - PEAK_MARGIN_KW, 0.0)
+
+
+def peak_limit(budget_kwh: float, imported_kwh: float, now: dt.datetime) -> float:
+    """Return the kW the grid may give for the rest of the hour to keep the budget.
+
+    What is left of the hour's budget after `imported_kwh`, spread over the time
+    left; 0 once the hour is over it.
+    """
+    left_h = (hour_start(now) + dt.timedelta(hours=1) - now).total_seconds() / 3600
+    # Spread over at least a quarter: the bound stays safe (the rest of the hour at
+    # it imports less than what is left) but no longer grows towards the hour's end,
+    # so the inverter does not get a new number every minute
+    return max(budget_kwh - imported_kwh, 0.0) / max(left_h, 0.25)

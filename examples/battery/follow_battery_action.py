@@ -15,8 +15,15 @@
 # charges the battery up to the baseline SOC, and the battery covers the load above
 # it. Peak shaving only works while no time-of-use window is active, so the windows
 # are turned off first. A manual `charge` or `pause` slot has no import target and
-# uses the time-of-use windows instead. The "Peak +/-" automations (slot 1) should be
-# off while this runs, peak shaving replaces them.
+# uses the time-of-use windows instead (a `pause` the charge window at 0 A, which
+# keeps the battery). The "Peak +/-" automations (slot 1) should be off while this
+# runs, peak shaving replaces them.
+#
+# The guard (sensor.energy_planner_fuse_guard: the main fuse and the hour's power
+# charge budget, docs/main-fuse.md) limits the import: the limit is the lowest of
+# the import target and its grid_limit_kw. With DISPATCH in every state; without it
+# only where there is an import target, since the peak shaving numbers are written
+# to flash and the guard's limit changes often.
 #
 # With DISPATCH (Solis Remote Dispatch, firmware where register 34502 reads 0xAA55,
 # solis_modbus 4.2+), every mode uses the inverter's real-time dispatch instead
@@ -27,9 +34,13 @@
 # usable grid power), dispatch's import limit does:
 #   charge          battery_charge, import limit = the import target
 #   sell            battery_discharge down to the target
+#   charge (manual) battery_charge at the slot's current, import limit = the guard's
+#                   (both charges: grid_import at the limit, as in a hold, while
+#                   the house is above it, since battery_charge never discharges)
 #   pause (hold)    grid_import at the import target without grid charging (the
 #                   battery covers the load above it), battery_hold without a target
-#                   or with one above HOLD_IMPORT_MAX;
+#                   or with one above HOLD_IMPORT_MAX, then grid_import at the
+#                   guard's limit while the house is above it (as in daylight);
 #                   in daylight battery_charge with import limit 0 (grid_import
 #                   curtails the PV), storing the PV surplus, and grid_import while
 #                   the house is above the PV plus the target (peak shaving)
@@ -38,6 +49,9 @@
 #                   export limit 0 (curtailing while the battery has room is not
 #                   supported: the plan empties it before negative prices)
 #   discharge       no dispatch, the inverter's self-use
+#   below the shutdown SOC in pause or discharge: battery_charge up to it, the
+#                   import capped at the house + TRICKLE_POWER (and the guard's
+#                   limit), so the inverter's own force charge (1 kW) never starts
 # The command is repeated every minute and has a failsafe of DISPATCH_FAILSAFE
 # minutes: if this script stops (HA down, the automation off), the inverter returns
 # to its own mode by itself.
@@ -114,6 +128,10 @@ MAX_DISCHARGE_POWER = 10000  # W, the most a `sell` asks for
 # higher target (no power charge, only the fuse) uses battery_hold
 HOLD_IMPORT_MAX = 10000  # W
 SHAVE_MIN_POWER = 100  # W, the margin for peak shaving in a daylight hold
+# W of import above the house that charges a pause or discharge below the shutdown
+# SOC back up; the inverter's own use takes part of it (600 gave 170-520 W into
+# Oscar's battery, 300 about 0, Nov 2026)
+TRICKLE_POWER = 600
 BATTERY_VOLTAGE = "sensor.solis_s6_solis_battery_voltage"  # V
 # The lowest SOC `hold` lets the battery cover peaks down to (the plan's reserve may
 # be used then, see docs/battery-plan.md)
@@ -203,19 +221,23 @@ charge = None  # (current, soc) for the charge window, None: off
 discharge = None  # (current, soc) for the discharge window, None: off
 peak = None  # (max grid power W, baseline soc) for peak shaving, None: off
 target = attributes.get("import_target_kw")
-grid_limit = None if target is None else int(round(target * 10)) * 100  # W
+# Rounded down: up would undo the plan's margin below the power charge peak
+target_limit = None if target is None else int(target * 10) * 100  # W
 guard = hass.states.get(FUSE_GUARD)
 guard_kw = guard.attributes.get("grid_limit_kw") if guard else None
 checked = (
     dt_util.parse_datetime(guard.attributes.get("updated") or "") if guard else None
 )
+guard_limit = None  # W, the fuse and peak guard's limit, None: none or old
 if (
-    grid_limit is not None
-    and guard_kw is not None
+    guard_kw is not None
     and checked is not None
     and (dt_util.now() - checked).total_seconds() < GUARD_MAX_AGE
 ):
-    grid_limit = min(grid_limit, int(guard_kw * 10) * 100)
+    guard_limit = int(guard_kw * 10) * 100
+# The lowest of the plan's target and the guard's limit, in every state
+limits = [w for w in (target_limit, guard_limit) if w is not None]
+grid_limit = min(limits) if limits else None
 
 last_mode = None  # the running dispatch mode, for the hysteresis below
 sent = hass.states.get(DISPATCH_STATE)
@@ -223,7 +245,44 @@ if sent is not None and sent.state == "on":
     last_mode = sent.attributes.get("mode")
 
 dispatch = None  # the solis_dispatch call's data, None: not used
-if DISPATCH and state == "charge" and soc is not None and grid_limit is not None:
+shutdown_soc = get_float(SHUTDOWN_SOC, 10.0)
+
+def shaving(limit):
+    """Return whether a hold shaves the house's load above `limit` (W) with the battery.
+
+    From when the house is above the PV plus the limit until the battery no longer
+    covers anything (SHAVE_MIN_POWER of hysteresis), so the hold keeps the battery
+    otherwise. Not started at the shutdown SOC: the battery can not cover anything
+    there, and starting would flip with battery_hold every minute.
+    """
+    if last_mode == "grid_import":
+        return (
+            get_state(BATTERY_DIRECTION) == "1"
+            and get_float(BATTERY_POWER) > SHAVE_MIN_POWER
+        )
+    return (
+        battery_soc > shutdown_soc
+        and get_float(HOUSE_POWER) - get_float(PV_POWER) > limit + SHAVE_MIN_POWER
+    )
+
+
+if (
+    DISPATCH
+    and state == "charge"
+    and soc is not None
+    and grid_limit is not None
+    and grid_limit <= HOLD_IMPORT_MAX
+    and shaving(grid_limit)
+):
+    # battery_charge never discharges, so load above the limit (a sauna the plan
+    # did not expect) is imported: cover it from the battery as a hold does
+    dispatch = {
+        "mode": "grid_import",
+        "power_watts": grid_limit,
+        "allow_grid_charge": False,
+        "soc_min": int(get_float(SHUTDOWN_SOC, 10.0)),
+    }
+elif DISPATCH and state == "charge" and soc is not None and target_limit is not None:
     # Charge from PV and the grid with the import capped at the target; the inverter
     # stops at soc_max
     dispatch = {
@@ -234,7 +293,7 @@ if DISPATCH and state == "charge" and soc is not None and grid_limit is not None
         "soc_max": int(soc),
     }
 elif DISPATCH and state == "charge" and soc is not None:
-    # A manual charge slot: at its current, without an import limit
+    # A manual charge slot: at its current, the import only capped by the guard
     power = MAX_CHARGE_POWER
     if current:
         power = min(current * get_float(BATTERY_VOLTAGE), power)
@@ -244,6 +303,8 @@ elif DISPATCH and state == "charge" and soc is not None:
         "allow_grid_charge": True,
         "soc_max": int(soc),
     }
+    if guard_limit is not None:
+        dispatch["import_limit_watts"] = guard_limit
 elif DISPATCH and state == "sell" and soc is not None:
     power = MAX_DISCHARGE_POWER
     if current:
@@ -254,7 +315,7 @@ elif DISPATCH and state == "sell" and soc is not None:
         "soc_min": int(soc),
     }
 elif DISPATCH and state == "pause":
-    if grid_limit is not None and get_state(SUN) == "above_horizon":
+    if target_limit is not None and get_state(SUN) == "above_horizon":
         # grid_import takes the house from the grid up to the target, then from the
         # PV, then from the battery, and curtails the PV it does not need (1.8 -> 0.1
         # kW with the house below the target, Oct 2026). battery_charge without import
@@ -262,15 +323,7 @@ elif DISPATCH and state == "pause":
         # import with a 2 kW target). So grid_import only while the house is above
         # the PV plus the target, where it curtails nothing: from when it is, until
         # the battery no longer covers anything (the PV is then the part used)
-        if last_mode == "grid_import":
-            shaving = (
-                get_state(BATTERY_DIRECTION) == "1"
-                and get_float(BATTERY_POWER) > SHAVE_MIN_POWER
-            )
-        else:
-            net = get_float(HOUSE_POWER) - get_float(PV_POWER)
-            shaving = net > grid_limit + SHAVE_MIN_POWER
-        if shaving and grid_limit <= HOLD_IMPORT_MAX:
+        if shaving(grid_limit) and grid_limit <= HOLD_IMPORT_MAX:
             dispatch = {
                 "mode": "grid_import",
                 "power_watts": grid_limit,
@@ -285,7 +338,7 @@ elif DISPATCH and state == "pause":
                 # Above the max SOC when the plan's hold ends higher (a full charge)
                 "soc_max": int(max(get_float(MAX_SOC, 100.0), soc or 0)),
             }
-    elif grid_limit is not None and grid_limit <= HOLD_IMPORT_MAX:
+    elif target_limit is not None and target_limit <= HOLD_IMPORT_MAX:
         # Import up to the target, the battery covers the load above it
         dispatch = {
             "mode": "grid_import",
@@ -293,8 +346,38 @@ elif DISPATCH and state == "pause":
             "allow_grid_charge": False,
             "soc_min": int(get_float(SHUTDOWN_SOC, 10.0)),
         }
+    elif (
+        guard_limit is not None
+        and guard_limit <= HOLD_IMPORT_MAX
+        and shaving(guard_limit)
+    ):
+        # No target (or one above HOLD_IMPORT_MAX): keep the battery, but cover the
+        # load above the guard's limit (the fuse, the hour's power charge budget)
+        dispatch = {
+            "mode": "grid_import",
+            "power_watts": guard_limit,
+            "allow_grid_charge": False,
+            "soc_min": int(get_float(SHUTDOWN_SOC, 10.0)),
+        }
     else:
         dispatch = {"mode": "battery_hold"}
+if DISPATCH and state in ("pause", "discharge") and 0 < battery_soc < shutdown_soc:
+    # A paused battery still drifts (Oscar 13 -> 6 % in 16 h, Nov 2026), and at the
+    # force charge SOC the inverter charges at 1 kW: trickle back to the shutdown SOC
+    # power_watts alone does not limit a grid charge (9.6 kW asked 300 W, S6-EH3P
+    # Nov 2026), so the import is capped at the house plus TRICKLE_POWER, and at the
+    # guard's limit (battery_charge does not discharge: below the house, no trickle)
+    house = get_float(HOUSE_POWER) - get_float(PV_POWER)
+    trickle_limit = int(max(house, 0) / 100) * 100 + TRICKLE_POWER
+    if grid_limit is not None:
+        trickle_limit = min(trickle_limit, max(grid_limit, 0))
+    dispatch = {
+        "mode": "battery_charge",
+        "power_watts": TRICKLE_POWER,
+        "import_limit_watts": trickle_limit,
+        "allow_grid_charge": True,
+        "soc_max": int(shutdown_soc),
+    }
 
 surplus = get_float(PV_POWER) - get_float(HOUSE_POWER)
 if DISPATCH and state == "sell-excess":
@@ -313,14 +396,16 @@ elif DISPATCH and state == "discard-excess":
 if dispatch is not None or DISPATCH:
     pass  # all the inverter's own modes off below
 elif state == "charge" and soc is not None:
-    if grid_limit is not None and PEAK_SHAVING_CHARGE:
+    # A manual charge slot (no target) keeps its charge window: not guarded here
+    if target_limit is not None and PEAK_SHAVING_CHARGE:
         # Charge from PV and the grid up to the import target
         peak = (grid_limit, soc)
     else:
         charge = (current, soc)
 elif state == "pause":
-    if grid_limit is not None and PEAK_SHAVING_HOLD:
-        # Keep the battery, it only covers the load above the import target. The
+    if target_limit is not None and PEAK_SHAVING_HOLD:
+        # Keep the battery, it only covers the load above the import target (and
+        # the guard's limit; without a target the charge window below). The
         # baseline is kept HOLD_SOC_MARGIN below the battery's SOC, so it does not
         # charge from the grid; it is only lowered, not raised.
         baseline = int(get_float(PEAK_BASELINE_SOC, 100.0))

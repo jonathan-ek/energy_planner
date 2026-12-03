@@ -13,6 +13,14 @@ setting, A), and for a car circuit fuse (`number.energy_planner_ev_circuit_fuse`
 `ev_circuit_load_sensors` (its load per phase, the car included, W or kW). The fuse
 is `number.energy_planner_main_fuse`, the margin `number.energy_planner_fuse_margin`.
 
+The peak guard (`fuse.peak_budget`, `fuse.peak_limit`) runs whenever the tariff has
+an import power charge, with or without a fuse: the hour's import so far is the
+live `grid_import_sensor` counter (kWh, the lowest of a list of meters) minus its
+value at the hour's start, taken at the first reading of each hour (UTC). After a
+restart or a silent counter that value comes from the 5-minute statistics instead
+(`_async_hour_start`), together with the month's hourly import for when there is
+no plan (`battery_plan._hourly_import`); until then there is no peak limit.
+
 The result is in `hass.data[DOMAIN]["fuse_guard"]` (None without a guard), published
 by `sensor.energy_planner_fuse_guard`; the inverter script and the car automation
 apply it.
@@ -20,18 +28,25 @@ apply it.
 
 import datetime as dt
 import logging
+from typing import Any
 
+from homeassistant.components.recorder import get_instance
+from homeassistant.components.recorder.statistics import statistics_during_period
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_utils
 
 from ..const import DOMAIN
 from . import ev, fuse, settings
-from .battery_plan import actions_now, car_status
+from .battery_plan import _hourly_import, actions_now, car_status
+from .timeline import hour_start
+from .utils import get_tariff
 
 _LOGGER = logging.getLogger(__name__)
 
 # Readings older than this are not used (the meter reports every 10-20 s)
 MAX_AGE = dt.timedelta(seconds=120)
+# How often the hour's start is fetched again while it is not known
+HOUR_START_RETRY = dt.timedelta(minutes=1)
 
 
 def _fresh(hass: HomeAssistant, entity_ids: list[str], now) -> bool:
@@ -63,7 +78,135 @@ def config_entities(config: dict) -> list[str]:
         ),
         *(settings.get(config, "ev_phase_current_sensors") or []),
         *(settings.get(config, "ev_circuit_load_sensors") or []),
+        # The peak guard's counter, also without a fuse
+        *_meters(config),
     ]
+
+
+def _meters(config: dict) -> list[str]:
+    """Return the grid import counters (`grid_import_sensor`: one or a list)."""
+    meters = settings.get(config, "grid_import_sensor") or []
+    return [meters] if isinstance(meters, str) else list(meters)
+
+
+async def _async_hour_start(
+    hass: HomeAssistant, meters: list[str], hour: dt.datetime, *, counters: bool
+) -> None:
+    """Fetch the month's hourly import and, with `counters`, the counters at `hour`.
+
+    The counters from the 5-minute statistics' row before the hour: its `state` is
+    the counter's last value before the hour (summing the hour's rows, as
+    `_hourly_import` does, stops at the last quarter start).
+    """
+    data = hass.data[DOMAIN]
+    month_start = dt_utils.start_of_local_day(
+        dt_utils.as_local(hour).date().replace(day=1)
+    )
+    history = await _hourly_import(hass, meters, month_start, hour)
+    starts = None
+    if counters:
+        before = hour - dt.timedelta(minutes=5)
+        stats = await get_instance(hass).async_add_executor_job(
+            statistics_during_period,
+            hass,
+            before,
+            hour,
+            set(meters),
+            "5minute",
+            {"energy": "kWh"},
+            {"state"},
+        )
+        values = [
+            next(
+                (
+                    row.get("state")
+                    for row in stats.get(meter, [])
+                    if row["start"] == before.timestamp()
+                ),
+                None,
+            )
+            for meter in meters
+        ]
+        if None not in values:
+            starts = tuple(values)
+    state = data.get("peak_hour")
+    if state is None or state["hour"] != hour:
+        return
+    data["peak_history"] = history
+    if starts is not None and state["starts"] is None:
+        state["starts"] = starts
+
+
+def _hour_import(hass: HomeAssistant, meters: list[str], now) -> float | None:
+    """Return the kWh imported this hour so far, None while it is not known.
+
+    The counters' values at the hour's start are taken at their first reading in
+    the hour, if the last hour's reading is recent (else a gap's import would be
+    lost); otherwise, and after a restart, from the statistics (`_async_hour_start`,
+    tried again every `HOUR_START_RETRY` while the row is not there yet). With
+    several meters the highest import counts (a lagging meter under-counts, and
+    live that is the optimistic side); a meter below its start (reset) is left out.
+    """
+    data = hass.data[DOMAIN]
+    values = [
+        settings.reading(hass, meter, unit="kWh", max_age=MAX_AGE, now=now)
+        for meter in meters
+    ]
+    if not values or None in values:
+        return None
+    counters = [value for value in values if value is not None]
+    hour = hour_start(now)
+    state = data.get("peak_hour")
+    if state is None or state["hour"] != hour:
+        continued = (
+            state is not None
+            and state["hour"] == hour - dt.timedelta(hours=1)
+            and now - state["seen"] <= MAX_AGE
+        )
+        state: dict[str, Any] = {
+            "hour": hour,
+            "starts": tuple(counters) if continued else None,
+            "tried": now,
+        }
+        data["peak_hour"] = state
+        hass.async_create_task(
+            _async_hour_start(hass, meters, hour, counters=not continued)
+        )
+    elif state["starts"] is None and now - state["tried"] >= HOUR_START_RETRY:
+        state["tried"] = now
+        hass.async_create_task(_async_hour_start(hass, meters, hour, counters=True))
+    state["seen"] = now
+    if state["starts"] is None:
+        return None
+    deltas = [c - s for c, s in zip(counters, state["starts"], strict=True)]
+    return max((d for d in deltas if d >= 0), default=None)
+
+
+def _peak(hass: HomeAssistant, now: dt.datetime) -> dict | None:
+    """Return the peak guard's limit and why, None without an import power charge.
+
+    Also None while the hour's import or the peak is not known (`_hour_import`).
+    The plan's peaks only while the plan covers now.
+    """
+    data = hass.data[DOMAIN]
+    tariff = get_tariff(hass)
+    if not any(not charge.export for charge in tariff.power_charges):
+        return None
+    imported = _hour_import(hass, _meters(data["config"]), now)
+    if imported is None:
+        return None
+    plan = data.get("plan")
+    peaks = plan.peaks if plan is not None and plan.index_at(now) is not None else ()
+    budget = fuse.peak_budget(
+        tariff, dt_utils.as_local(now), peaks, data.get("peak_history")
+    )
+    if budget is None:
+        return None
+    return {
+        "peak_limit_kw": round(fuse.peak_limit(budget, imported, now), 2),
+        "peak_budget_kw": round(budget, 2),
+        "hour_import_kwh": round(imported, 2),
+    }
 
 
 def _reading(
@@ -132,22 +275,14 @@ def _car_wanted(hass: HomeAssistant, now: dt.datetime) -> bool:
     return car["state"] == "charge"
 
 
-def update_guard(hass: HomeAssistant) -> None:
-    """Recalculate the guard from the live readings (kept while a reading is missing).
-
-    The grid limit and the charger's current are smoothed (`fuse.smooth`), so the
-    inverter and the charger's cloud API only get real changes.
-    """
-    data = hass.data[DOMAIN]
-    config = settings.fuse(data["config"])
-    if config is None:
-        data["fuse_guard"] = None
-        return
-    now = dt_utils.now()
+def _fuse_part(
+    hass: HomeAssistant, config: settings.FuseSettings, now: dt.datetime
+) -> tuple[dict, float] | None:
+    """Return the fuse's limits and the inverter meter's offset, None: no reading."""
     reading = _reading(hass, config, now)
     if reading is None:
-        return
-    guard = fuse.limits(
+        return None
+    limits = fuse.limits(
         reading,
         config.main_fuse_a,
         config.margin_a,
@@ -156,15 +291,64 @@ def update_guard(hass: HomeAssistant) -> None:
         ev_wanted=_car_wanted(hass, now),
         circuit_a=config.ev_circuit_fuse_a,
     )
+    offset = 0.0
     meter_kw = settings.reading(
         hass, config.inverter_grid_power_sensor, unit="kW", max_age=MAX_AGE, now=now
     )
     if meter_kw is not None:
         # The inverter limits its own meter's reading: shift by what it misses
         offset = sum(reading.phase_kw) - meter_kw
-        guard["grid_limit_kw"] = max(guard["grid_limit_kw"] - offset, 0.0)
-        guard["inverter_meter_offset_kw"] = round(offset, 2)
+        limits["inverter_meter_offset_kw"] = round(offset, 2)
+    return limits, offset
+
+
+def update_guard(hass: HomeAssistant) -> None:
+    """Recalculate the guard from the live readings (kept while a reading is missing).
+
+    The fuse part needs a fuse and its phase sensors, the peak part an import power
+    charge (`_peak`); `grid_limit_kw` is the lower of the two. Each part runs on its
+    own: a missing fuse reading keeps the fuse's last values for `MAX_AGE` (and the
+    whole last guard without a peak part), after that the guard is peak-only, and a
+    failing part leaves the other working. The
+    grid limit and the charger's current are smoothed (`fuse.smooth`), so the
+    inverter and the charger's cloud API only get real changes; at a new hour the
+    grid limit starts afresh, so a tight hour's limit does not carry over.
+    """
+    data = hass.data[DOMAIN]
+    config = settings.fuse(data["config"])
+    now = dt_utils.now()
+    part = None
+    if config is not None:
+        try:
+            part = _fuse_part(hass, config, now)
+        except Exception:
+            _LOGGER.exception("Fuse guard failed")
+        if part is not None:
+            data["fuse_guard_fuse"] = (part, now)
+    try:
+        peak = _peak(hass, now)
+    except Exception:
+        _LOGGER.exception("Peak guard failed")
+        peak = None
+    if config is not None and part is None:
+        if peak is None:
+            return
+        saved = data.get("fuse_guard_fuse")
+        part = saved[0] if saved and now - saved[1] <= MAX_AGE else None
+    guard, offset = (dict(part[0]), part[1]) if part is not None else ({}, 0.0)
+    if peak is not None:
+        guard.update(peak)
+        guard["grid_limit_kw"] = min(
+            guard.get("grid_limit_kw", peak["peak_limit_kw"]), peak["peak_limit_kw"]
+        )
+    if not guard:
+        data["fuse_guard"] = None
+        return
+    guard["grid_limit_kw"] = max(guard["grid_limit_kw"] - offset, 0.0)
     smoothing = data.setdefault("fuse_guard_smoothing", {})
+    if smoothing.get("hour") != hour_start(now):
+        smoothing["hour"] = hour_start(now)
+        smoothing.pop("grid", None)
     smoothing["grid"] = fuse.smooth(
         smoothing.get("grid"),
         guard["grid_limit_kw"],
@@ -174,7 +358,12 @@ def update_guard(hass: HomeAssistant) -> None:
         fuse.GRID_MARGIN_KW,
     )
     guard["grid_limit_kw"] = round(smoothing["grid"][0], 1)
-    if config.ev_charger_current_number:
+    # No "ev_current_a" before the fuse's first reading
+    if (
+        config is not None
+        and config.ev_charger_current_number
+        and "ev_current_a" in guard
+    ):
         smoothing["ev"] = fuse.smooth(
             smoothing.get("ev"),
             guard["ev_current_a"],
@@ -183,6 +372,10 @@ def update_guard(hass: HomeAssistant) -> None:
             fuse.EV_RAISE_INTERVAL,
         )
         guard["ev_current_a"] = int(smoothing["ev"][0])
+    elif config is not None and config.ev_charger_current_number:
+        # Peak-only while the fuse has no fresh reading: keep the car's last current
+        # (a pause stays 0); None would let the car automation resume unchecked
+        guard["ev_current_a"] = (data.get("fuse_guard") or {}).get("ev_current_a")
     else:
         guard["ev_current_a"] = None
     guard["updated"] = now.isoformat()

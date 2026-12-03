@@ -1,15 +1,18 @@
 """Tests for the main fuse guard."""
 
+import dataclasses
 import datetime as dt
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
 
 from custom_components.energy_planner.const import DOMAIN
-from custom_components.energy_planner.planner import fuse, fuse_guard
+from custom_components.energy_planner.planner import fuse, fuse_guard, tariff
+
+from .plans import make_plan
 
 TZ = ZoneInfo("Europe/Stockholm")
 NOW = dt.datetime(2026, 10, 11, 11, 47, tzinfo=TZ)
@@ -191,14 +194,20 @@ def test_the_sensors_are_tracked_before_a_fuse_is_set():
         "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
         "inverter_ac_power_sensor": "sensor.inverter",
         "inverter_grid_power_sensor": "",
+        "grid_import_sensor": ["sensor.counter", "sensor.tibber"],
     }
     assert fuse_guard.config_entities(config) == [
         "sensor.l1",
         "sensor.l2",
         "sensor.l3",
         "sensor.inverter",
+        # The peak guard's counters, also without a fuse
+        "sensor.counter",
+        "sensor.tibber",
     ]
-    assert fuse_guard.config_entities({}) == []
+    assert fuse_guard.config_entities({}) == [
+        "sensor.matarstallning_aktiv_energi_uttag"
+    ]
 
 
 @pytest.mark.parametrize(
@@ -348,3 +357,288 @@ def test_update_guard_reads_the_circuit_only_with_its_fuse():
         hass.data[DOMAIN].pop("fuse_guard_smoothing")
         fuse_guard.update_guard(hass)
         assert hass.data[DOMAIN]["fuse_guard"]["ev_current_a"] == 10
+
+
+# Tekniska verken's day and night power charges (Nov 2026)
+PEAK_TARIFF = tariff.Tariff(
+    power_charges=(
+        tariff.PowerCharge(81.25, tariff.Period(start_hour=6, end_hour=23)),
+        tariff.PowerCharge(40.0, tariff.Period(start_hour=23, end_hour=6)),
+    )
+)
+SAUNA = dt.datetime(2026, 11, 29, 20, 15, tzinfo=TZ)
+# The plan's peaks that day: the day peak 6.21 kW (22 Nov 06-07), the night's 3.0
+PEAKS = (
+    {"charge": 0, "month": "2026-11", "reached_kw": 6.21, "planned_kw": 6.21},
+    {"charge": 1, "month": "2026-11", "reached_kw": 3.0, "planned_kw": 3.0},
+)
+
+
+def test_peak_guard_keeps_the_hour_at_the_planned_peak():
+    """Test the 2026-11-29 sauna: 2.2 kWh by 20:15 leaves 3.96 kWh for 45 minutes."""
+    budget = fuse.peak_budget(PEAK_TARIFF, SAUNA, PEAKS, None)
+    assert budget is not None
+    assert budget == pytest.approx(6.16)
+    assert fuse.peak_limit(budget, 2.2, SAUNA) == pytest.approx(3.96 / 0.75)
+    # Over the budget already: nothing more from the grid
+    assert fuse.peak_limit(budget, 6.5, SAUNA) == 0.0
+    # Nothing imported at the hour's start: the whole budget
+    assert fuse.peak_limit(budget, 0.0, SAUNA.replace(minute=0)) == pytest.approx(6.16)
+    # The last quarter: spread over a quarter, not growing towards the hour's end
+    end = SAUNA.replace(minute=59, second=59)
+    assert fuse.peak_limit(3.0, 0.0, end) == pytest.approx(12.0)
+    assert fuse.peak_limit(3.0, 0.0, SAUNA.replace(minute=50)) == pytest.approx(12.0)
+
+
+def test_peak_guard_budget_per_charge_and_plan():
+    """Test the raised peak, the night charge, the history and no import charge."""
+    raised = ({**PEAKS[0], "planned_kw": 9.0}, PEAKS[1])
+    assert fuse.peak_budget(PEAK_TARIFF, SAUNA, raised, None) == pytest.approx(8.95)
+    night = SAUNA.replace(hour=23, minute=30)
+    assert fuse.peak_budget(PEAK_TARIFF, night, PEAKS, None) == pytest.approx(2.95)
+    # Without a plan: the month's reached peak in the charge's period (UTC hours)
+    history = {
+        dt.datetime(2026, 11, 22, 5, tzinfo=dt.UTC): 6.21,  # 06-07 local
+        dt.datetime(2026, 11, 22, 4, tzinfo=dt.UTC): 7.0,  # 05-06: the night's
+        dt.datetime(2026, 10, 30, 12, tzinfo=dt.UTC): 9.0,  # last month
+    }
+    assert fuse.peak_budget(PEAK_TARIFF, SAUNA, (), history) == pytest.approx(6.16)
+    # An old plan below the month's reached peak: the reached peak
+    higher = {**history, dt.datetime(2026, 11, 28, 18, tzinfo=dt.UTC): 7.5}
+    assert fuse.peak_budget(PEAK_TARIFF, SAUNA, PEAKS, higher) == pytest.approx(7.45)
+    # No hour of this month in the period known (none fetched, the month's first
+    # hours, last month's history after the rollover): no budget, not 0
+    assert fuse.peak_budget(PEAK_TARIFF, SAUNA, (), {}) is None
+    night_only = {dt.datetime(2026, 11, 1, 0, tzinfo=dt.UTC): 2.0}
+    assert fuse.peak_budget(PEAK_TARIFF, SAUNA, (), night_only) is None
+    december = SAUNA.replace(month=12, day=1, hour=7)
+    assert fuse.peak_budget(PEAK_TARIFF, december, (), history) is None
+    # A plan of last month is not used, nor is anything known without history
+    old = ({**PEAKS[0], "month": "2026-10"},)
+    assert fuse.peak_budget(PEAK_TARIFF, SAUNA, old, None) is None
+    assert fuse.peak_budget(tariff.Tariff(), SAUNA, PEAKS, history) is None
+    export = tariff.Tariff(power_charges=(tariff.PowerCharge(10.0, export=True),))
+    assert fuse.peak_budget(export, SAUNA, PEAKS, history) is None
+
+
+def peak_hass(states, config=None, plan=None):
+    """Return a hass with the peak guard's counter, the plan and captured tasks."""
+    hass = MagicMock()
+    hass.states.get = states.get
+    hass.data = {
+        DOMAIN: {
+            "config": {"grid_import_sensor": "sensor.counter", **(config or {})},
+            "plan": plan,
+        }
+    }
+    hass.tasks = []
+    hass.async_create_task = hass.tasks.append
+    return hass
+
+
+async def run_tasks(hass, counter_at_hour=None):
+    """Run the guard's statistics fetches, the 5-minute row's state as given."""
+    recorder = MagicMock()
+    recorder.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
+
+    def statistics(_hass, start, _end, ids, *_):
+        if counter_at_hour is None:
+            return {}
+        return {
+            i: [{"start": start.timestamp(), "state": counter_at_hour}] for i in ids
+        }
+
+    with (
+        patch.object(fuse_guard, "get_instance", return_value=recorder),
+        patch.object(fuse_guard, "statistics_during_period", statistics),
+        patch.object(fuse_guard, "_hourly_import", AsyncMock(return_value={})),
+    ):
+        while hass.tasks:
+            await hass.tasks.pop(0)
+
+
+def guard_at(hass, moment):
+    """Update the guard at `moment` with the Tekniska verken tariff."""
+    with (
+        patch.object(fuse_guard.dt_utils, "now", return_value=moment),
+        patch.object(fuse_guard, "get_tariff", return_value=PEAK_TARIFF),
+    ):
+        fuse_guard.update_guard(hass)
+    return hass.data[DOMAIN]["fuse_guard"]
+
+
+async def test_peak_guard_counts_the_hour_from_the_counter():
+    """Test the hour's start at its first reading, and without a fuse."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {"sensor.counter": state(1000.0, "kWh", hour - dt.timedelta(seconds=10))}
+    hass = peak_hass(states, plan=plan)
+    # The hour before: its start is not known (no statistics), no guard
+    assert guard_at(hass, hour - dt.timedelta(seconds=10)) is None
+    await run_tasks(hass)
+    # The first reading of the hour is its start
+    states["sensor.counter"] = state(1000.01, "kWh", hour + dt.timedelta(seconds=5))
+    guard = guard_at(hass, hour + dt.timedelta(seconds=5))
+    assert guard["hour_import_kwh"] == 0.0
+    await run_tasks(hass)
+    states["sensor.counter"] = state(1002210, "Wh", SAUNA)
+    guard = guard_at(hass, SAUNA)
+    assert guard["hour_import_kwh"] == pytest.approx(2.2)
+    assert guard["peak_budget_kw"] == pytest.approx(6.16)
+    assert guard["peak_limit_kw"] == pytest.approx(3.96 / 0.75, abs=0.01)
+    assert guard["grid_limit_kw"] == pytest.approx(5.1, abs=0.06)  # less the margin
+    assert guard["ev_current_a"] is None
+    assert "room_a" not in guard
+    # A silent counter: no peak limit, and without a fuse no guard
+    assert guard_at(hass, SAUNA + dt.timedelta(minutes=5)) is None
+
+
+async def test_peak_guard_after_a_restart_uses_the_statistics():
+    """Test the hour's start from the 5-minute row before it, after a restart."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    hass = peak_hass({"sensor.counter": state(1002.2, "kWh", SAUNA)}, plan=plan)
+    assert guard_at(hass, SAUNA) is None
+    await run_tasks(hass, counter_at_hour=1000.0)
+    guard = guard_at(hass, SAUNA)
+    assert guard["hour_import_kwh"] == pytest.approx(2.2)
+    # A missing row leaves the hour without a peak limit
+    hass = peak_hass({"sensor.counter": state(1002.2, "kWh", SAUNA)}, plan=plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass)
+    assert guard_at(hass, SAUNA) is None
+
+
+async def test_peak_guard_and_fuse_take_the_lower_limit():
+    """Test the fuse and the peak limit together, and the fuse without a counter."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        "sensor.l1": state(1.5, "kW", SAUNA),
+        "sensor.l2": state(1.5, "kW", SAUNA),
+        "sensor.l3": state(1.5, "kW", SAUNA),
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+    }
+    config = {
+        "main_fuse": 20,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    guard = guard_at(hass, SAUNA)
+    # The fuse allows 13.8 kW, the hour 5.28
+    assert guard["room_a"] == pytest.approx(13.5, abs=0.05)
+    assert guard["grid_limit_kw"] == pytest.approx(5.1, abs=0.06)
+    # A fuse lower than the peak guard: 6 A allows 4.14 kW
+    hass.data[DOMAIN]["config"]["main_fuse"] = 6
+    del hass.data[DOMAIN]["fuse_guard_smoothing"]
+    assert guard_at(hass, SAUNA)["grid_limit_kw"] == pytest.approx(4.1, abs=0.06)
+    # Without the counter the fuse part still works
+    del states["sensor.counter"]
+    del hass.data[DOMAIN]["fuse_guard_smoothing"]
+    guard = guard_at(hass, SAUNA)
+    assert "peak_limit_kw" not in guard
+    assert guard["grid_limit_kw"] == pytest.approx(4.1, abs=0.06)
+
+
+async def test_peak_guard_retries_the_hour_start():
+    """Test that a missing 5-minute row is fetched again, at most once a minute."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {"sensor.counter": state(1002.2, "kWh", SAUNA)}
+    hass = peak_hass(states, plan=plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass)
+    assert guard_at(hass, SAUNA + dt.timedelta(seconds=30)) is None
+    assert not hass.tasks
+    assert guard_at(hass, SAUNA + dt.timedelta(minutes=1)) is None
+    assert len(hass.tasks) == 1
+    await run_tasks(hass, counter_at_hour=1000.0)
+    guard = guard_at(hass, SAUNA + dt.timedelta(minutes=1))
+    assert guard["hour_import_kwh"] == pytest.approx(2.2)
+
+
+async def test_peak_guard_takes_the_highest_meter():
+    """Test a lagging meter and one that reset with a list of meters."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+        "sensor.tibber": state(1001.0, "kWh", SAUNA),
+    }
+    config = {"grid_import_sensor": ["sensor.counter", "sensor.tibber"]}
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    assert guard_at(hass, SAUNA)["hour_import_kwh"] == pytest.approx(2.2)
+    states["sensor.tibber"] = state(3.0, "kWh", SAUNA)
+    states["sensor.counter"] = state(1001.0, "kWh", SAUNA)
+    assert guard_at(hass, SAUNA)["hour_import_kwh"] == pytest.approx(1.0)
+
+
+async def test_peak_guard_starts_each_hour_afresh():
+    """Test that a tight hour's limit does not carry over into the next."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    late = hour.replace(minute=59, second=50)
+    states = {"sensor.counter": state(1006.5, "kWh", late)}
+    hass = peak_hass(states, plan=plan)
+    guard_at(hass, late)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    assert guard_at(hass, late)["grid_limit_kw"] == 0.0
+    # 15 s later in the next hour: the whole budget at once, not after a minute
+    nxt = hour + dt.timedelta(hours=1, seconds=5)
+    states["sensor.counter"] = state(1006.5, "kWh", nxt)
+    assert guard_at(hass, nxt)["grid_limit_kw"] == pytest.approx(6.2)  # 6.16
+    await run_tasks(hass)
+
+
+async def test_peak_guard_and_fuse_run_on_their_own():
+    """Test a missing fuse reading and a failing part."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        "sensor.l1": state(1.5, "kW", SAUNA),
+        "sensor.l2": state(1.5, "kW", SAUNA),
+        "sensor.l3": state(1.5, "kW", SAUNA),
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+    }
+    config = {
+        "main_fuse": 6,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    assert guard_at(hass, SAUNA)["grid_limit_kw"] == pytest.approx(4.1, abs=0.06)
+    # A missing phase: the fuse's last values within MAX_AGE, the peak part goes on
+    minute = SAUNA + dt.timedelta(minutes=1)
+    states["sensor.l2"] = state("unavailable", reported=minute)
+    states["sensor.counter"] = state(1002.5, "kWh", minute)
+    guard = guard_at(hass, minute)
+    assert guard["room_a"] == pytest.approx(-0.5, abs=0.05)
+    assert guard["hour_import_kwh"] == pytest.approx(2.5)
+    # A failing part leaves the other working
+    with patch.object(fuse_guard, "_peak", side_effect=RuntimeError):
+        assert "room_a" in guard_at(hass, minute)
+    with patch.object(fuse_guard, "_fuse_part", side_effect=RuntimeError):
+        guard = guard_at(hass, minute)
+    assert guard["room_a"] == pytest.approx(-0.5, abs=0.05)
+    assert guard["hour_import_kwh"] == pytest.approx(2.5)
+    # Beyond MAX_AGE the fuse's values are dropped: a peak-only guard
+    states["sensor.counter"] = state(1005.5, "kWh", SAUNA + dt.timedelta(minutes=30))
+    guard = guard_at(hass, SAUNA + dt.timedelta(minutes=30))
+    assert "room_a" not in guard
+    assert guard["ev_current_a"] is None
+    assert guard["hour_import_kwh"] == pytest.approx(5.5)
+    # 0.66 kWh left for the last quarter, less the smoothing margin
+    assert guard["grid_limit_kw"] == pytest.approx(0.66 / 0.25 - 0.2, abs=0.06)
+    # With a charger the car keeps its last current (a fuse pause stays 0), not None
+    hass.data[DOMAIN]["config"]["ev_charger_current_number"] = "number.charger"
+    hass.data[DOMAIN]["fuse_guard"]["ev_current_a"] = 0
+    later = SAUNA + dt.timedelta(minutes=31)
+    states["sensor.counter"] = state(1005.6, "kWh", later)
+    assert guard_at(hass, later)["ev_current_a"] == 0
