@@ -6,6 +6,10 @@ forecasts and the grid tariff. The integration only *produces* the plan and the
 actions as HA entities; applying them to the devices is done outside the integration
 by scripts/automations (see `examples/`).
 
+Language: talk with the user in Swedish or English, whichever they write in. Everything
+in the repo stays in English: code, identifiers, comments, docstrings, docs and commit
+messages (the Swedish card labels and example entity names are the exception).
+
 Domain terms (plan, mode, run, action, action state, manual slot, setting, reading)
 are defined in `GLOSSARY.md`. Decisions: `docs/adr/`.
 
