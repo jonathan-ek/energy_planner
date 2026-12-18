@@ -146,7 +146,10 @@ charge, with or without a fuse:
   covers now, the room is at least the plan's car power for the quarter
   (`EvPlan.power_kw`), since the plan has the battery cover the rest: capped to the
   peak limit, the battery idled and an 11 kW car planned at a 6 kW peak got about
-  half its energy. A car whose current is not reported yet (below 6 A) is taken to
+  half its energy. Not while the peak is at risk (`peak_at_risk`, below): then the
+  battery the plan counted on does not hold (more house load or less SOC than
+  planned) and the plan's car would take the grid above the limit, so the car is
+  capped to the plain room. A car whose current is not reported yet (below 6 A) is taken to
   draw its setting (attribute `ev_unreported_a`, what `house_a` then counts as the
   house's): else a car that just started looked like house load for about a minute
   and was paused at once, to resume 15 minutes later (`fuse.smooth`). Not while the

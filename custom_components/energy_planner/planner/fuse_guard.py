@@ -438,7 +438,9 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
     the car and the inverter); the battery is not counted on for a car the plan does
     not have, but while a fresh plan covers now the room is at least the plan's car
     power this quarter (the plan has the battery cover it: capped, the battery idled
-    and the car got about half its energy). Below the charger's lowest current the
+    and the car got about half its energy), unless the peak is at risk
+    (`peak_at_risk`: more house or less battery than planned, so the plan's car
+    would take the grid above the limit). Below the charger's lowest current the
     car pauses (0). The charger reports its current about once a minute and the
     meter every 10-20 s, so a car that just started looks like house load: its
     setting not reported yet (`ev_unreported_a`) is taken as the car's, or it would
@@ -464,7 +466,13 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
     house_w = (sum(guard["house_a"]) - phases * unreported_a) * fuse.VOLTAGE
     room_w = (guard["peak_limit_kw"] + (pv_kw or 0.0)) * 1000 - house_w
     plan = data.get("plan")
-    if plan is not None and plan.ev is not None and not plan.is_stale(now):
+    # Not while the peak is at risk: the battery the plan counted on does not hold
+    if (
+        plan is not None
+        and plan.ev is not None
+        and not plan.is_stale(now)
+        and guard.get("peak_at_risk") is None
+    ):
         room_w = max(room_w, (plan.value_at(now, plan.ev.power_kw) or 0.0) * 1000)
     room_a = math.floor(room_w / (phases * fuse.VOLTAGE) + 1e-9)
     if room_a < current:

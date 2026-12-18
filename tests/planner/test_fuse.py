@@ -896,6 +896,11 @@ async def test_peak_guard_gives_the_car_the_plans_power():
     guard_at(hass, SAUNA)
     await run_tasks(hass, counter_at_hour=1000.0)
     assert guard_at(hass, SAUNA)["ev_current_a"] == 16
+    # The peak at risk (the battery not holding): capped to the peak limit, paused
+    for risk in ("over", "battery"):
+        del hass.data[DOMAIN]["fuse_guard_smoothing"]
+        with patch.object(fuse_guard, "_peak_risk", return_value=risk):
+            assert guard_at(hass, SAUNA)["ev_current_a"] == 0
     # A plan without the car, or a stale one: capped to the peak limit, paused
     stale = dataclasses.replace(car, finished=hour - dt.timedelta(minutes=20))
     no_car = dataclasses.replace(make_plan(hour, size=8), peaks=TIGHT)
