@@ -7,7 +7,8 @@ Method and numbers come from a backtest on the real HA data (Oct 2026):
   `climate.hallen` was in `heat` mode × its modelled draw, see `docs/heat-pump.md`), which are
   planned separately. Forecast per local hour =
   mean of (last 7 days' profile, last 4 same-type days' profile; same type =
-  workday/weekend), using only days before today, then split evenly into quarters.
+  workday/offday; offdays are weekends and the Swedish holidays and eves of
+  `price_estimate.swedish_holidays`, e.g. 1 and 6 January, 24-26 and 31 December), using only days before today, then split evenly into quarters.
   About 24% hourly and 14% daily error. Quarter profiles, temperature and gradient
   boosting gave no real improvement (district heating, so the load hardly depends on
   temperature). Before profiling, hours more than 3.5 kWh above the median of the same
@@ -50,9 +51,10 @@ Method and numbers come from a backtest on the real HA data (Oct 2026):
   named in the title (`PLANNED_LOAD_DEFAULTS`: bastu 5, torktumlare 2.5, tvätt 1.5,
   disk 1, gäster 4, elbil/ladda 20 kWh), otherwise the event is ignored. The energy is
   spread evenly over the event, so the event should cover when the load runs.
-- **Reserve** = `forecast_weekend_reserve` spread over Sat/Sun
+- **Reserve** = `forecast_weekend_reserve` spread over offdays' (weekends and
+  holidays, as above, since Dec 2026)
   `forecast_reserve_start`–`forecast_reserve_end` (default 18–22, when the sauna
-  usually runs), for unplanned weekend load. Holidays are not detected.
+  usually runs), for unplanned weekend load.
 - **Away:** events in the same calendar whose title contains `borta`, `bortrest` or
   `away` (`forecast.AWAY_WORDS`, all-day events too) mark the quarters they cover as
   `away`: no weekend reserve there. The battery keeps `battery_reserve_soc`, and the

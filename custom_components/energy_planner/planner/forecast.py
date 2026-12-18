@@ -27,6 +27,7 @@ from typing import Any
 
 from . import ev as ev_need
 from . import heat_pump
+from .price_estimate import is_offday
 from .timeline import QUARTER, Timeline, at_local
 
 
@@ -92,11 +93,6 @@ HEAT_PUMP_MIN_SHARE = 0.75
 HEAT_PUMP_MIN_REFERENCES = 3
 # Per hour; more is another load (the MSZ-AP42 draws at most about 1.9 kW)
 HEAT_PUMP_MAX_KW = 2.5
-
-
-def is_offday(day: dt.date) -> bool:
-    """Weekend; holidays are not known here."""
-    return day.weekday() >= 5
 
 
 def hourly_load_forecast(

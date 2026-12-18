@@ -458,3 +458,10 @@ def test_published_attributes():
     }  # fmt: skip
     assert attributes["starts"][0] == "2026-10-07T00:00:00+02:00"
     assert len(attributes["yesterday_starts"]) == 96
+
+
+def test_holidays_are_offdays():
+    """Test that the load profile and the reserve take holidays as offdays."""
+    assert forecast.is_offday(dt.date(2027, 1, 1))  # New Year's Day, a Friday
+    assert forecast.is_offday(dt.date(2026, 12, 24))  # Christmas Eve, a Thursday
+    assert not forecast.is_offday(dt.date(2027, 1, 4))
