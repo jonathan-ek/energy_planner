@@ -38,6 +38,11 @@ FULL_SOC = 99
 METER_MAX_AGE = dt.timedelta(minutes=5)
 
 
+# kW of net import on the phases below which a counter may stand still: above it a
+# kWh counter with 3 decimals moves within seconds
+STILL_IMPORT_KW = 0.1
+
+
 def trusted_counters(
     hass: HomeAssistant, meters: list[str], now: dt.datetime, max_age: dt.timedelta
 ) -> list[str]:
@@ -45,28 +50,36 @@ def trusted_counters(
 
     A counter last reported within `max_age`, or any counter while the phase
     sensors (`grid_phase_import_sensors` / `_export_sensors`, the same meter's
-    telegrams, e.g. the HAN port's) are: MQTT does not write an unchanged value, so
-    a counter that stands still because nothing is imported looks old while its
-    meter is alive. shortcut: assumes the phases and the counters come from one
-    meter; a second counter that freezes alone is still trusted, which only
-    under-counts it, and the highest counts live.
+    telegrams, e.g. the HAN port's) are and show no net import (below
+    `STILL_IMPORT_KW`): MQTT does not write an unchanged value, so a counter that
+    stands still because nothing is imported looks old while its meter is alive,
+    but one that stands still while the phases import is broken (it would read
+    the hour as empty). shortcut: assumes the phases and the counters come from
+    one meter; a second counter that freezes alone while nothing is imported is
+    still trusted, which only under-counts it, and the highest counts live.
     """
     config = hass.data[DOMAIN]["config"]
-    phases = [
-        *(settings.get(config, "grid_phase_import_sensors") or []),
-        *(settings.get(config, "grid_phase_export_sensors") or []),
-    ]
-    alive = any(
+    imports = settings.get(config, "grid_phase_import_sensors") or []
+    exports = settings.get(config, "grid_phase_export_sensors") or []
+    idle = any(
         (state := hass.states.get(entity_id)) is not None
         and now - state.last_reported <= max_age
-        for entity_id in phases
+        for entity_id in (*imports, *exports)
     )
+    if idle:
+        readings = [
+            settings.reading(hass, entity_id, unit="kW") for entity_id in imports
+        ]
+        net_kw = sum(kw or 0.0 for kw in readings) - sum(
+            settings.reading(hass, entity_id, unit="kW") or 0.0 for entity_id in exports
+        )
+        idle = None not in readings and net_kw < STILL_IMPORT_KW
     return [
         meter
         for meter in meters
         if settings.reading(hass, meter) is not None
         and (
-            alive or settings.reading(hass, meter, max_age=max_age, now=now) is not None
+            idle or settings.reading(hass, meter, max_age=max_age, now=now) is not None
         )
     ]
 

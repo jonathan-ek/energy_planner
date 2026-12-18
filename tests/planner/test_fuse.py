@@ -727,6 +727,9 @@ async def test_peak_guard_trusts_a_still_counter_while_its_meter_reports():
     await run_tasks(hass, counter_at_hour=1000.0)
     guard = guard_at(hass, late)
     assert guard["hour_import_kwh"] == pytest.approx(2.2)
+    # Still while the phases import: the counter is broken, not trusted
+    states["sensor.l1"] = state(2.0, "kW", late)
+    assert at_budget_rate(guard_at(hass, late))
     # The phases silent too: the counter is not trusted
     states["sensor.l1"] = state(0.0, "kW", SAUNA)
     assert at_budget_rate(guard_at(hass, late))

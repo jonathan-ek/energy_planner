@@ -97,9 +97,11 @@ charge, with or without a fuse:
   one or a list), its live value minus its value at the hour's start (UTC), and of
   those the highest (a lagging or silent meter under-counts, and live that is the
   optimistic side). A counter counts while it was reported within 2 min, or while
-  the phase sensors are (`battery_plan.trusted_counters`: MQTT does not write an
-  unchanged value, so a HAN counter that stands still because nothing is imported
-  looks old while the meter reports). Left out: a meter below its start (reset), and
+  the phase sensors are and their net import is below 0.1 kW
+  (`battery_plan.trusted_counters`: MQTT does not write an unchanged value, so a HAN
+  counter that stands still because nothing is imported looks old while the meter
+  reports; one that stands still while the phases import is broken, and would give
+  the hour as empty, 2-4 × the budget's rate). Left out: a meter below its start (reset), and
   one above 1.5 × the main fuse's power over the time so far (a meter that stood
   still and resumed: on 2026-12-18 the HAN counter came back 69 kWh higher and the
   guard took the hour as spent, limit 0). A meter's start is its first reading in

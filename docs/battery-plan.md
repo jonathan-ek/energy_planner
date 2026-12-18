@@ -117,7 +117,8 @@ with it off, self-use. An inverter script follows the action sensor
   highest meter counts (an under-count leaves the rest of the hour too much), of
   those with the row before the hour, within 1.5 × the fuse's power over the time so
   far (a stop's energy), and whose live counter is trusted (reported within 5
-  minutes, or the phase sensors are: a meter that stands still reads 0 so far, so
+  minutes, or the phase sensors are and import less than 0.1 kW net; a counter
+  standing still while they import is broken: a meter that stands still reads 0 so far, so
   each re-plan saw the hour empty on 2026-12-16, the HAN reader silent: 3.4 kW
   against a 1.77 kW day peak); without any the hour is left out, so each quarter only
   gets its share of the level. Without it every re-plan within an hour saw only the quarters left and
