@@ -4,7 +4,7 @@
 (state: the mode now, none from a stale plan; the attributes keep the last plan).
 `sensor.energy_planner_battery_action` resolves what to do now
 (`battery_action.resolve`): a manual slot covering now wins (see `docs/architecture.md` "Manual slots");
-with `enabled` on, the plan (self-use if the plan is stale, see `plan.py`, or ends);
+with `enabled` on, the plan (self-use if the plan is stale, see `plan.py`, or ends, and `pause` at or below `battery_reserve_soc` then, so the peak guard can still shave);
 with it off, self-use. An inverter script follows the action sensor
 (`examples/battery/follow_battery_action.py`).
 

@@ -137,6 +137,20 @@ def test_old_plan_falls_back_to_self_use():
     assert (result["state"], result["source"]) == ("discharge", "fallback")
 
 
+def test_fallback_keeps_the_reserve():
+    """Test that without a plan the reserve is kept, so the peak guard can shave."""
+    old = plan(["charge"], [60.0], updated=START - dt.timedelta(hours=1))
+    battery = dataclasses.replace(BATTERY, reserve_soc=20.0)
+    result = resolve(None, old, battery=battery, soc=18.0)
+    assert (result["state"], result["source"], result["soc"]) == (
+        "pause",
+        "fallback",
+        20,
+    )
+    result = resolve(None, old, battery=battery, soc=30.0)
+    assert (result["state"], result["source"]) == ("discharge", "fallback")
+
+
 def test_plan_not_covering_now():
     """Test the fallback when the plan has ended."""
     later = NOW + dt.timedelta(hours=3)

@@ -7,7 +7,8 @@ script (`sensor.energy_planner_battery_action`):
 - A manual slot wins: source `manual`, also without a plan.
 - With the planner on, the battery follows the plan: source `plan`. If the plan is
   missing, stale (plan.py) or does not cover now, the battery falls back to
-  self-use: source `fallback`.
+  self-use, or to `pause` at or below the reserve SOC so the peak guard can still
+  shave: source `fallback`.
 - With the planner off, self-use: source `none`.
 
 The plan keeps the battery above the reserve SOC. When the battery is at or below it
@@ -98,6 +99,23 @@ def plan_action(
         # Planned for a manual slot that has been removed since; not to follow
         run, reason = None, "manual slot removed"
     if run is None or plan is None:
+        reserve = max(battery.shutdown_soc, battery.reserve_soc)
+        if (
+            soc is not None
+            and battery.reserve_soc > battery.shutdown_soc
+            and soc <= reserve
+        ):
+            # Self-use would empty the reserve, then nothing shaves a peak: keep it,
+            # the peak guard's limit then shaves (Dec 2026 audit)
+            return _action(
+                "pause",
+                "fallback",
+                mode="hold",
+                soc=round(reserve),
+                plan=plan,
+                reason=reason,
+                reserve=True,
+            )
         return _action("discharge", "fallback", plan=plan, reason=reason)
     index = run.index
     mode = run.value[0]
