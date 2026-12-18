@@ -971,6 +971,13 @@ def test_peak_battery_short_counts_the_plans_car():
     assert not fuse_guard._battery_short(hass, {**guard, "ev_current_a": 0}, 6.0, SAUNA)
     hass.data[DOMAIN]["peak_heat_pump_off"] = hour + dt.timedelta(hours=1)
     assert not fuse_guard._battery_short(hass, guard, 6.0, SAUNA)
+    # The car planned for this quarter only: (11 - 3) kW for 0.25 h = 2 kWh, enough
+    del hass.data[DOMAIN]["peak_heat_pump_off"]
+    one = [0.0, 11.0] + [0.0] * 6
+    hass.data[DOMAIN]["plan"] = make_plan(
+        hour, ev_power_kw=one, finished=hour + dt.timedelta(hours=1)
+    )
+    assert not fuse_guard._battery_short(hass, guard, 6.0, SAUNA)
 
 
 async def test_peak_guard_does_not_add_up_a_reused_grid():

@@ -170,8 +170,10 @@ charge, with or without a fuse:
   2.5 kW, and three oven cycles took the heat pump off for the hour), i.e. the
   battery does not hold it (empty, or the load beyond its power); `battery` once the
   house (`house_a`) less the PV above the limit until the hour ends, plus the plan's
-  car above the room it leaves while the car gets the plan's power (an 11 kW car at
-  a 6 kW limit and 3 kW of house needs 6 kWh for 45 minutes, unwarned before), has
+  car above the room it leaves while the car gets the plan's power, per quarter left
+  in the hour (an 11 kW car at a 6 kW limit and 3 kW of house needs 6 kWh for 45
+  minutes, unwarned before; planned for the current quarter only, 2 kWh, where the
+  quarter's power over the whole hour warned falsely), has
   needed more than the battery has above its shutdown SOC for 3 minutes (a heat pump's or an
   oven's start is a moment: on one reading the heat pump starting each hour turned
   itself off). Then `sensor.energy_planner_heat_pump_action` turns a run `off`
@@ -182,7 +184,12 @@ charge, with or without a fuse:
   into the new hour, for which the heat pump is turned off again; only while the
   guard's `updated` is under 2 minutes old, so a frozen guard does not warn every
   hour). `grid_kw` comes from the phases, or the inverter's meter while they
-  are silent.
+  are silent. A home without the fuse part (no `main_fuse` or no phase sensors) has
+  no `grid_kw` or `house_a`, so no `peak_at_risk`, no heat pump shedding and no car
+  cap: the peak limit then only caps the battery. The hour's risk state
+  (`peak_heat_pump_off`, the excess sum, the battery-short timer) is in memory only:
+  a restart in an hour at risk turns the heat pump and the plan's car floor back on
+  until the risk is seen again.
 - Limits: in the last minutes the limit can swing to 0 after a heavy start (right
   while the battery can cover). Charges on the mean of several peaks or one per day
   are approximate (`planned_kw` is a mean, not a per-hour threshold); exact for

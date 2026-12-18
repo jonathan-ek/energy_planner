@@ -391,10 +391,11 @@ def _battery_short(hass: HomeAssistant, guard: dict, limit: float, now) -> bool:
     """Return whether the battery can not cover the house above `limit` this hour.
 
     The house (`house_a`) less the PV above the limit until the hour ends, plus the
-    plan's car above the room it leaves while the car gets the plan's power
-    (`_plan_car_kw`: the battery covers it; left out, an 11 kW car at a 6 kW limit
-    emptied the battery unwarned), against the battery's energy above its shutdown
-    SOC; False while either is not known.
+    plan's car above the room it leaves while the car gets the plan's power, per
+    quarter left in the hour (`_plan_car_hour`: the battery covers it; left out, an
+    11 kW car at a 6 kW limit emptied the battery unwarned; the current quarter's car
+    over the whole hour warned of a car planned for one quarter only), against the
+    battery's energy above its shutdown SOC; False while either is not known.
     """
     data = hass.data[DOMAIN]
     config = data["config"]
@@ -412,8 +413,9 @@ def _battery_short(hass: HomeAssistant, guard: dict, limit: float, now) -> bool:
     house_kw = sum(guard["house_a"]) * fuse.VOLTAGE / 1000
     left_h = (hour_start(now) + dt.timedelta(hours=1) - now).total_seconds() / 3600
     room_kw = limit + (pv_kw or 0.0) - house_kw
-    car_kw = _plan_car_kw(data, now) if guard.get("ev_current_a") else 0.0
-    need_kwh = (max(-room_kw, 0.0) + max(car_kw - max(room_kw, 0.0), 0.0)) * left_h
+    car = _plan_car_hour(data, now) if guard.get("ev_current_a") else []
+    car_kwh = sum(max(kw - max(room_kw, 0.0), 0.0) * h for kw, h in car)
+    need_kwh = max(-room_kw, 0.0) * left_h + car_kwh
     available_kwh = max(soc - battery.shutdown_soc, 0.0) / 100 * battery.capacity_kwh
     return need_kwh > available_kwh
 
@@ -427,6 +429,16 @@ def _plan_car_kw(data: dict, now: dt.datetime) -> float:
     floor came back minutes after the netted `over` cleared, and the car was raised
     to the plan's power and over the limit again, up to 4 times an hour.
     """
+    car = _plan_car_hour(data, now)
+    return car[0][0] if car else 0.0
+
+
+def _plan_car_hour(data: dict, now: dt.datetime) -> list[tuple[float, float]]:
+    """Return the fresh plan's car power (kW) and its hours left, per quarter.
+
+    From `now` to the hour's end, the first quarter from `now` on; empty when
+    `_plan_car_kw` gives 0.
+    """
     off = data.get("peak_heat_pump_off")
     plan = data.get("plan")
     if (
@@ -434,9 +446,19 @@ def _plan_car_kw(data: dict, now: dt.datetime) -> float:
         or plan is None
         or plan.ev is None
         or plan.is_stale(now)
+        or (index := plan.index_at(now)) is None
     ):
-        return 0.0
-    return plan.value_at(now, plan.ev.power_kw) or 0.0
+        return []
+    end = hour_start(now) + dt.timedelta(hours=1)
+    car = []
+    start = now
+    while start < end and index < len(plan.ev.power_kw):
+        stop = min(plan.timeline.quarter_end(index), end)
+        car.append(
+            (plan.ev.power_kw[index] or 0.0, (stop - start).total_seconds() / 3600)
+        )
+        start, index = stop, index + 1
+    return car
 
 
 def _heat_pump_off(data: dict, guard: dict, now: dt.datetime) -> None:
