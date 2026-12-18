@@ -693,6 +693,36 @@ async def test_peak_guard_falls_back_to_the_inverter_meter():
     assert guard["grid_limit_kw"] == pytest.approx(6.16 - 0.5, abs=0.06)
 
 
+async def test_peak_guard_lowers_the_car():
+    """Test the car's current within what the peak limit leaves after the house."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        "sensor.l1": state(1.5, "kW", SAUNA),
+        "sensor.l2": state(1.5, "kW", SAUNA),
+        "sensor.l3": state(1.5, "kW", SAUNA),
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+        "number.ev": state(16.0, "A", SAUNA),
+        "sensor.pv": state(0.0, "kW", SAUNA),
+    }
+    config = {
+        "main_fuse": 25,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+        "ev_charger_current_number": "number.ev",
+        "forecast_pv_sensor": "sensor.pv",
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    # 5.28 kW for the rest of the hour, 4.5 for the house: 1.1 A, the car paused
+    assert guard_at(hass, SAUNA)["ev_current_a"] == 0
+    # 5 kW of PV: 8.4 A
+    states["sensor.pv"] = state(5.0, "kW", SAUNA)
+    del hass.data[DOMAIN]["fuse_guard_smoothing"]
+    assert guard_at(hass, SAUNA)["ev_current_a"] == 8
+
+
 async def test_peak_guard_starts_each_hour_afresh():
     """Test that a tight hour's limit does not carry over into the next."""
     hour = SAUNA.replace(minute=0)

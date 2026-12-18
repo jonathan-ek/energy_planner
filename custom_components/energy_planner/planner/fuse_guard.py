@@ -28,6 +28,7 @@ apply it.
 
 import datetime as dt
 import logging
+import math
 from typing import Any
 
 from homeassistant.components.recorder import get_instance
@@ -365,6 +366,34 @@ def _heat_pump_off(data: dict, guard: dict, now: dt.datetime) -> None:
         guard["heat_pump_off_until"] = off.astimezone(now.tzinfo).isoformat()
 
 
+def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None:
+    """Lower the car's current to what the peak limit leaves after the house.
+
+    The fuse part raises the car to the fuse's room; the peak limit only capped the
+    battery, which then fed the car until empty (a car the plan did not see charges
+    at full power: about 10 kW from the grid after, Dec 2026 audit). The room is the
+    peak limit plus the PV (`forecast_pv_sensor`) less the house (`house_a`, without
+    the car and the inverter); the battery is not counted on for the car. Below the
+    charger's lowest current the car pauses (0).
+    """
+    current = guard.get("ev_current_a")
+    if current is None or "house_a" not in guard or "peak_limit_kw" not in guard:
+        return
+    config = hass.data[DOMAIN]["config"]
+    pv_kw = settings.reading(
+        hass,
+        settings.get(config, "forecast_pv_sensor"),
+        unit="kW",
+        max_age=MAX_AGE,
+        now=now,
+    )
+    house_w = sum(guard["house_a"]) * fuse.VOLTAGE
+    room_w = (guard["peak_limit_kw"] + (pv_kw or 0.0)) * 1000 - house_w
+    room_a = math.floor(room_w / (len(guard["house_a"]) * fuse.VOLTAGE) + 1e-9)
+    if room_a < current:
+        guard["ev_current_a"] = room_a if room_a >= fuse.EV_MIN_A else 0
+
+
 def update_guard(hass: HomeAssistant) -> None:
     """Recalculate the guard from the live readings (kept while a reading is missing).
 
@@ -418,6 +447,7 @@ def update_guard(hass: HomeAssistant) -> None:
             guard.get("grid_limit_kw", peak["peak_limit_kw"]), peak["peak_limit_kw"]
         )
     _heat_pump_off(data, guard, now)
+    _car_within_peak(hass, guard, now)
     if not guard:
         data["fuse_guard"] = None
         return

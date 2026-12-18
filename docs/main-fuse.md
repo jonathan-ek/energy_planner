@@ -129,6 +129,12 @@ charge, with or without a fuse:
   smoothed (`fuse.smooth`) as above, starting afresh at each hour so a tight hour's
   near-0 limit does not need a minute to rise in the next. On 2026-11-29: 2.2
   kWh by 20:15 of 6.16 leaves 5.3 kW for the rest of the hour.
+- Car: with a charger current setting, `ev_current_a` is also kept within what
+  `peak_limit_kw` plus the PV (`forecast_pv_sensor`) leaves after the house
+  (`house_a`, without the car and the inverter), paused below 6 A: the fuse part
+  raises the car to the fuse's room and the peak limit only capped the battery, which
+  then fed the car until empty (a car the plan does not see, its need unknown,
+  charges at full power, Dec 2026 audit). The battery is not counted on for the car.
 - Heat pump: when the grid (the phases' net import, attribute `grid_kw`) stays above
   `peak_limit_kw` by more than 0.1 kW for 2 minutes, the battery does not hold the
   limit (empty, or the load beyond its power), so `sensor.energy_planner_heat_pump_action`
