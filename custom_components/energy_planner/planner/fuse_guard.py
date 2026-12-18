@@ -414,7 +414,10 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
     at full power: about 10 kW from the grid after, Dec 2026 audit). The room is the
     peak limit plus the PV (`forecast_pv_sensor`) less the house (`house_a`, without
     the car and the inverter); the battery is not counted on for the car. Below the
-    charger's lowest current the car pauses (0).
+    charger's lowest current the car pauses (0). The charger reports its current
+    about once a minute and the meter every 10-20 s, so a car that just started
+    looks like house load: its setting not reported yet (`ev_unreported_a`) is
+    taken as the car's, or it would pause at once and wait 15 minutes to resume.
     """
     current = guard.get("ev_current_a")
     if current is None or "house_a" not in guard or "peak_limit_kw" not in guard:
@@ -427,9 +430,11 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
         max_age=MAX_AGE,
         now=now,
     )
-    house_w = sum(guard["house_a"]) * fuse.VOLTAGE
+    phases = len(guard["house_a"])
+    unreported_a = guard.get("ev_unreported_a", 0.0)
+    house_w = (sum(guard["house_a"]) - phases * unreported_a) * fuse.VOLTAGE
     room_w = (guard["peak_limit_kw"] + (pv_kw or 0.0)) * 1000 - house_w
-    room_a = math.floor(room_w / (len(guard["house_a"]) * fuse.VOLTAGE) + 1e-9)
+    room_a = math.floor(room_w / (phases * fuse.VOLTAGE) + 1e-9)
     if room_a < current:
         guard["ev_current_a"] = room_a if room_a >= fuse.EV_MIN_A else 0
 

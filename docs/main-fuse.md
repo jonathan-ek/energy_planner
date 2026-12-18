@@ -135,6 +135,10 @@ charge, with or without a fuse:
   raises the car to the fuse's room and the peak limit only capped the battery, which
   then fed the car until empty (a car the plan does not see, its need unknown,
   charges at full power, Dec 2026 audit). The battery is not counted on for the car.
+  A car whose current is not reported yet (below 6 A) is taken to draw its setting
+  (attribute `ev_unreported_a`, what `house_a` then counts as the house's): else a
+  car that just started looked like house load for about a minute and was paused at
+  once, to resume 15 minutes later (`fuse.smooth`).
 - Peak at risk (`peak_at_risk`): `over` once the grid (`grid_kw`) has imported
   0.02 kWh above `peak_limit_kw` this hour (1 kW over for 1.2 minutes; summed, so a
   grid swinging around the limit still counts), i.e. the battery does not hold it

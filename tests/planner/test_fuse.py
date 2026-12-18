@@ -730,9 +730,8 @@ async def test_peak_guard_lowers_the_car():
     hour = SAUNA.replace(minute=0)
     plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
     states = {
-        "sensor.l1": state(1.5, "kW", SAUNA),
-        "sensor.l2": state(1.5, "kW", SAUNA),
-        "sensor.l3": state(1.5, "kW", SAUNA),
+        **{f"sensor.l{n}": state(1.5 + CAR_KW, "kW", SAUNA) for n in (1, 2, 3)},
+        **{f"sensor.ev{n}": state(16.0, "A", SAUNA) for n in (1, 2, 3)},
         "sensor.counter": state(1002.2, "kWh", SAUNA),
         "number.ev": state(16.0, "A", SAUNA),
         "sensor.pv": state(0.0, "kW", SAUNA),
@@ -741,6 +740,7 @@ async def test_peak_guard_lowers_the_car():
         "main_fuse": 25,
         "fuse_margin": 0,
         "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+        "ev_phase_current_sensors": ["sensor.ev1", "sensor.ev2", "sensor.ev3"],
         "ev_charger_current_number": "number.ev",
         "forecast_pv_sensor": "sensor.pv",
     }
@@ -753,6 +753,37 @@ async def test_peak_guard_lowers_the_car():
     states["sensor.pv"] = state(5.0, "kW", SAUNA)
     del hass.data[DOMAIN]["fuse_guard_smoothing"]
     assert guard_at(hass, SAUNA)["ev_current_a"] == 8
+
+
+async def test_peak_guard_keeps_a_car_not_reported_yet():
+    """Test a car that has started but whose current the charger has not reported."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    # 0.3 kW of house and the car at 6 A per phase: 5.04 kW under the 5.28 kW limit
+    car_kw = 6 * fuse.VOLTAGE / 1000
+    states = {
+        **{f"sensor.l{n}": state(0.3 + car_kw, "kW", SAUNA) for n in (1, 2, 3)},
+        **{f"sensor.ev{n}": state(0.0, "A", SAUNA) for n in (1, 2, 3)},
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+        "number.ev": state(6.0, "A", SAUNA),
+    }
+    config = {
+        "main_fuse": 25,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+        "ev_phase_current_sensors": ["sensor.ev1", "sensor.ev2", "sensor.ev3"],
+        "ev_charger_current_number": "number.ev",
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    guard = guard_at(hass, SAUNA)
+    assert guard["ev_unreported_a"] == 6
+    assert guard["ev_current_a"] == 6
+    # Reported: the same
+    for n in (1, 2, 3):
+        states[f"sensor.ev{n}"] = state(6.0, "A", SAUNA)
+    assert guard_at(hass, SAUNA)["ev_current_a"] == 6
 
 
 async def test_peak_guard_starts_each_hour_afresh():
