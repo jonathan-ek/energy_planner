@@ -12,7 +12,15 @@ triggers:
   - trigger: template
     value_template: >-
       {{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') is not none }}
-conditions: []
+  # A risk lasting into the new hour (the delay below ends at hh:00): warn again,
+  # the heat pump is off for that hour too
+  - trigger: time_pattern
+    minutes: 0
+    seconds: 30
+conditions:
+  - condition: template
+    value_template: >-
+      {{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') is not none }}
 actions:
   - variables:
       risk: "{{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') }}"
