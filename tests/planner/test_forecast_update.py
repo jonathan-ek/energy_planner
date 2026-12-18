@@ -151,6 +151,19 @@ async def test_update_forecast_with_planned_loads(mock_hass):
     assert [e["summary"] for e in result["planned_events"]] == ["Bastu"]
     planned = dict(zip(result["starts"], result["planned"], strict=True))
     assert planned[sauna[0].isoformat()] == pytest.approx(5.0 / 8)
+    # The calendar failing next time: the last read's sauna is kept
+    with (
+        patch.object(forecast_update.dt_utils, "now", return_value=NOW),
+        patch.object(forecast_update, "_forecast_solar_sources", return_value=[]),
+        patch.object(forecast_update, "_hourly_means", return_value=statistics()),
+        patch.object(forecast_update, "_solar_planes", return_value=(None, [])),
+        patch.object(
+            forecast_update, "_calendar_events", side_effect=RuntimeError("boom")
+        ),
+    ):
+        await forecast_update.async_update_forecast(mock_hass)
+    result = mock_hass.data[DOMAIN]["forecast"].to_attributes()
+    assert result["planned_tomorrow"] == pytest.approx(5.0)
 
 
 async def test_calendar_failure_does_not_stop_forecast(mock_hass):

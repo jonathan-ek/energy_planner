@@ -248,13 +248,23 @@ async def _away_periods(hass: HomeAssistant, calendar_id, start, end):
     ]
 
 
+# hass.data key: the planned loads of the last calendar read that worked
+LAST_PLANNED_LOADS = "last_planned_loads"
+
+
 async def _planned_loads(hass: HomeAssistant, calendar_id, start, end):
-    """Planned loads (start, end, kWh, summary) from the calendar."""
+    """Planned loads (start, end, kWh, summary) from the calendar.
+
+    When the calendar can not be read, the last read's loads that have not ended:
+    without them the plan empties the battery before a sauna it knew of (Dec 2026
+    audit).
+    """
+    data = hass.data[DOMAIN]
     try:
         events = await _calendar_events(hass, calendar_id, start, end)
     except Exception:
         _LOGGER.exception("Failed to read planned loads from %s", calendar_id)
-        return []
+        return [load for load in data.get(LAST_PLANNED_LOADS, []) if load[1] > start]
     planned = []
     for event_start, event_end, summary, description in events:
         if forecast.is_away_event(summary):
@@ -264,6 +274,7 @@ async def _planned_loads(hass: HomeAssistant, calendar_id, start, end):
             _LOGGER.debug("Ignoring calendar event without energy: %s", summary)
             continue
         planned.append((event_start, event_end, kwh, summary))
+    data[LAST_PLANNED_LOADS] = planned
     return planned
 
 

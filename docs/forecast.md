@@ -46,7 +46,9 @@ Method and numbers come from a backtest on the real HA data (Oct 2026):
   `pv_source` says which. Its PV is None on days it does not reach (so the plan ends
   there instead of planning them without sun).
 - **Planned loads** come from timed events in the local calendar
-  `calendar.energiplan` (recurring events work; all-day events are ignored). Energy:
+  `calendar.energiplan` (recurring events work; all-day events are ignored; when the
+  calendar can not be read, the last read's loads that have not ended are kept, so a
+  known sauna is not dropped). Energy:
   `<n> kWh` in the title or description, otherwise the sum of defaults for activities
   named in the title (`PLANNED_LOAD_DEFAULTS`: bastu 5, torktumlare 2.5, tvätt 1.5,
   disk 1, gäster 4, elbil/ladda 20 kWh), otherwise the event is ignored. The energy is
