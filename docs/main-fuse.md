@@ -179,7 +179,9 @@ charge, with or without a fuse:
   costs little against 45 kr/kW (the owner's choice, 2026-12-18), and
   `examples/battery/peak_at_risk_alert_automation.yml` notifies the phone (a sauna
   is not shed; at most once an hour, and again at hh:00:30 while the risk lasts
-  into the new hour, for which the heat pump is turned off again). `grid_kw` comes from the phases, or the inverter's meter while they
+  into the new hour, for which the heat pump is turned off again; only while the
+  guard's `updated` is under 2 minutes old, so a frozen guard does not warn every
+  hour). `grid_kw` comes from the phases, or the inverter's meter while they
   are silent.
 - Limits: in the last minutes the limit can swing to 0 after a heavy start (right
   while the battery can cover). Charges on the mean of several peaks or one per day

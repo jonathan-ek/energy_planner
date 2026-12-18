@@ -18,9 +18,14 @@ triggers:
     minutes: 0
     seconds: 30
 conditions:
+  # A fresh guard (it updates at least every minute): a frozen one keeps its last
+  # `peak_at_risk`, and the hh:00:30 trigger would warn of it every hour
   - condition: template
     value_template: >-
-      {{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') is not none }}
+      {% set updated = state_attr('sensor.energy_planner_fuse_guard', 'updated') %}
+      {{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') is not none
+         and updated is not none
+         and (now() - as_datetime(updated)).total_seconds() < 120 }}
 actions:
   - variables:
       risk: "{{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') }}"
