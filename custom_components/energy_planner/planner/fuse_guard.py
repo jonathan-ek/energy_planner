@@ -390,10 +390,14 @@ def _peak_risk(hass: HomeAssistant, guard: dict, now: dt.datetime) -> str | None
 def _battery_short(hass: HomeAssistant, guard: dict, limit: float, now) -> bool:
     """Return whether the battery can not cover the house above `limit` this hour.
 
-    The house (`house_a`) less the PV above the limit until the hour ends against
-    the battery's energy above its shutdown SOC; False while either is not known.
+    The house (`house_a`) less the PV above the limit until the hour ends, plus the
+    plan's car above the room it leaves while the car gets the plan's power
+    (`_plan_car_kw`: the battery covers it; left out, an 11 kW car at a 6 kW limit
+    emptied the battery unwarned), against the battery's energy above its shutdown
+    SOC; False while either is not known.
     """
-    config = hass.data[DOMAIN]["config"]
+    data = hass.data[DOMAIN]
+    config = data["config"]
     battery = settings.battery(config)
     soc = settings.reading(hass, battery.soc_sensor, max_age=MAX_AGE, now=now)
     if "house_a" not in guard or soc is None:
@@ -407,9 +411,32 @@ def _battery_short(hass: HomeAssistant, guard: dict, limit: float, now) -> bool:
     )
     house_kw = sum(guard["house_a"]) * fuse.VOLTAGE / 1000
     left_h = (hour_start(now) + dt.timedelta(hours=1) - now).total_seconds() / 3600
-    need_kwh = max(house_kw - (pv_kw or 0.0) - limit, 0.0) * left_h
+    room_kw = limit + (pv_kw or 0.0) - house_kw
+    car_kw = _plan_car_kw(data, now) if guard.get("ev_current_a") else 0.0
+    need_kwh = (max(-room_kw, 0.0) + max(car_kw - max(room_kw, 0.0), 0.0)) * left_h
     available_kwh = max(soc - battery.shutdown_soc, 0.0) / 100 * battery.capacity_kwh
     return need_kwh > available_kwh
+
+
+def _plan_car_kw(data: dict, now: dt.datetime) -> float:
+    """Return the fresh plan's car power now, the floor of the car's peak room.
+
+    0 without a fresh plan for the car, and for the rest of the hour once the peak
+    has been at risk (`peak_heat_pump_off`, set until the hour ends): the battery the
+    plan counted on does not hold. Dropped only while `peak_at_risk` lasted, the
+    floor came back minutes after the netted `over` cleared, and the car was raised
+    to the plan's power and over the limit again, up to 4 times an hour.
+    """
+    off = data.get("peak_heat_pump_off")
+    plan = data.get("plan")
+    if (
+        (off is not None and now < off)
+        or plan is None
+        or plan.ev is None
+        or plan.is_stale(now)
+    ):
+        return 0.0
+    return plan.value_at(now, plan.ev.power_kw) or 0.0
 
 
 def _heat_pump_off(data: dict, guard: dict, now: dt.datetime) -> None:
@@ -438,8 +465,8 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
     the car and the inverter); the battery is not counted on for a car the plan does
     not have, but while a fresh plan covers now the room is at least the plan's car
     power this quarter (the plan has the battery cover it: capped, the battery idled
-    and the car got about half its energy), unless the peak is at risk
-    (`peak_at_risk`: more house or less battery than planned, so the plan's car
+    and the car got about half its energy), unless the peak has been at risk this
+    hour (`_plan_car_kw`: more house or less battery than planned, so the plan's car
     would take the grid above the limit). Below the charger's lowest current the
     car pauses (0). The charger reports its current about once a minute and the
     meter every 10-20 s, so a car that just started looks like house load: its
@@ -465,15 +492,7 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
     unreported_a = 0.0 if paused else guard.get("ev_unreported_a", 0.0)
     house_w = (sum(guard["house_a"]) - phases * unreported_a) * fuse.VOLTAGE
     room_w = (guard["peak_limit_kw"] + (pv_kw or 0.0)) * 1000 - house_w
-    plan = data.get("plan")
-    # Not while the peak is at risk: the battery the plan counted on does not hold
-    if (
-        plan is not None
-        and plan.ev is not None
-        and not plan.is_stale(now)
-        and guard.get("peak_at_risk") is None
-    ):
-        room_w = max(room_w, (plan.value_at(now, plan.ev.power_kw) or 0.0) * 1000)
+    room_w = max(room_w, _plan_car_kw(data, now) * 1000)
     room_a = math.floor(room_w / (phases * fuse.VOLTAGE) + 1e-9)
     if room_a < current:
         guard["ev_current_a"] = room_a if room_a >= fuse.EV_MIN_A else 0

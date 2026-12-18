@@ -912,6 +912,67 @@ async def test_peak_guard_gives_the_car_the_plans_power():
         assert guard_at(hass, SAUNA)["ev_current_a"] == 0
 
 
+async def test_peak_guard_keeps_the_car_capped_for_the_hour_at_risk():
+    """Test the plan's car power dropped for the rest of the hour once at risk.
+
+    Dropped only while `peak_at_risk` lasted, the netted `over` cleared minutes after
+    the cap and the car was raised to 16 A and over the limit again.
+    """
+    hour = SAUNA.replace(minute=0)
+    car = dataclasses.replace(
+        make_plan(
+            hour,
+            size=8,
+            ev_power_kw=[3 * CAR_KW] * 8,
+            finished=hour + dt.timedelta(hours=1),
+        ),
+        peaks=TIGHT,
+    )
+    hass, states = car_hass(car, car_a=16, imported=tight_import(SAUNA))
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    with patch.object(fuse_guard, "_peak_risk", return_value="over"):
+        assert guard_at(hass, SAUNA)["ev_current_a"] == 0
+    # The risk cleared: still capped to the plain room for the hour
+    later = SAUNA + dt.timedelta(minutes=5)
+    set_car(states, later, car_a=0, imported=tight_import(later))
+    del hass.data[DOMAIN]["fuse_guard_smoothing"]
+    guard = guard_at(hass, later)
+    assert "peak_at_risk" not in guard
+    assert guard["ev_current_a"] == 0
+    # The next hour: the plan's power again
+    nxt = hour + dt.timedelta(hours=1, minutes=5)
+    set_car(states, nxt, car_a=0, imported=tight_import(nxt))
+    guard_at(hass, nxt)
+    await run_tasks(hass, counter_at_hour=1000.0 + tight_import(nxt.replace(minute=0)))
+    del hass.data[DOMAIN]["fuse_guard_smoothing"]
+    assert guard_at(hass, nxt)["ev_current_a"] == 16
+
+
+def test_peak_battery_short_counts_the_plans_car():
+    """Test the battery covering the plan's car above the room it leaves.
+
+    An 11 kW car at a 6 kW limit, 3 kW of house, 45 minutes left: (3 + 11 - 6) kW
+    for 0.75 h = 6 kWh against 5.5 above the shutdown SOC.
+    """
+    hour = SAUNA.replace(minute=0)
+    car = make_plan(
+        hour, size=8, ev_power_kw=[11.0] * 8, finished=hour + dt.timedelta(hours=1)
+    )
+    config = {
+        "battery_soc_sensor": "sensor.soc",
+        "battery_capacity": 10000,
+        "battery_shutdown_soc": 10,
+    }
+    hass = peak_hass({"sensor.soc": state(65.0, "%", SAUNA)}, config, car)
+    guard = {"house_a": [1000 / fuse.VOLTAGE] * 3, "ev_current_a": 16}
+    assert fuse_guard._battery_short(hass, guard, 6.0, SAUNA)
+    # No car charging, or the plan's power dropped for the hour at risk: enough
+    assert not fuse_guard._battery_short(hass, {**guard, "ev_current_a": 0}, 6.0, SAUNA)
+    hass.data[DOMAIN]["peak_heat_pump_off"] = hour + dt.timedelta(hours=1)
+    assert not fuse_guard._battery_short(hass, guard, 6.0, SAUNA)
+
+
 async def test_peak_guard_does_not_add_up_a_reused_grid():
     """Test that the fuse's last values within MAX_AGE do not count a frozen grid."""
     hour = SAUNA.replace(minute=0)

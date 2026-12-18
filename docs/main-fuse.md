@@ -148,10 +148,13 @@ charge, with or without a fuse:
   covers now, the room is at least the plan's car power for the quarter
   (`EvPlan.power_kw`), since the plan has the battery cover the rest: capped to the
   peak limit, the battery idled and an 11 kW car planned at a 6 kW peak got about
-  half its energy. Not while the peak is at risk (`peak_at_risk`, below): then the
+  half its energy. Not for the rest of the hour once the peak has been at risk
+  (`peak_at_risk`, below; kept as the heat pump's `heat_pump_off_until`): then the
   battery the plan counted on does not hold (more house load or less SOC than
   planned) and the plan's car would take the grid above the limit, so the car is
-  capped to the plain room. A car whose current is not reported yet (below 6 A) is taken to
+  capped to the plain room (dropped only while `peak_at_risk` lasted, the netted
+  `over` cleared minutes after the cap and the car was raised over the limit again,
+  up to 4 times an hour). A car whose current is not reported yet (below 6 A) is taken to
   draw its setting (attribute `ev_unreported_a`, what `house_a` then counts as the
   house's): else a car that just started looked like house load for about a minute
   and was paused at once, to resume 15 minutes later (`fuse.smooth`). Not while the
@@ -166,8 +169,10 @@ charge, with or without a fuse:
   just under the limit each load step is one 10 s reading over, about 0.007 kWh at
   2.5 kW, and three oven cycles took the heat pump off for the hour), i.e. the
   battery does not hold it (empty, or the load beyond its power); `battery` once the
-  house (`house_a`) less the PV above the limit until the hour ends has needed more
-  than the battery has above its shutdown SOC for 3 minutes (a heat pump's or an
+  house (`house_a`) less the PV above the limit until the hour ends, plus the plan's
+  car above the room it leaves while the car gets the plan's power (an 11 kW car at
+  a 6 kW limit and 3 kW of house needs 6 kWh for 45 minutes, unwarned before), has
+  needed more than the battery has above its shutdown SOC for 3 minutes (a heat pump's or an
   oven's start is a moment: on one reading the heat pump starting each hour turned
   itself off). Then `sensor.energy_planner_heat_pump_action` turns a run `off`
   (source `peak`) until the hour ends (attribute `heat_pump_off_until`); an hour off
