@@ -134,8 +134,11 @@ with it off, self-use. An inverter script follows the action sensor
   7.66 kW in every day quarter against a 6.16 kW budget). So once on the chosen plan
   each quarter's published target and `peak_levels` are cut to its planned import plus
   what the hour's budget (the planned peak less the margin, or the hour's planned mean
-  if higher, less what the hour imported before the plan) leaves of the hour's plan;
-  modes, SOC, imports and cost are unchanged. The targets are not the only limit
+  if higher, less what the hour imported before the plan) leaves of the hour's plan,
+  shared evenly by the hour's quarters in the plan (each with all of it let the hour
+  reach the planned peak plus 4 × that slack with every quarter at its target, Dec
+  2026 audit; 2026-12-18 showed 7.26 kW targets against a 3.35 kW budget); modes,
+  SOC, imports and cost are unchanged. The targets are not the only limit
   either: the peak guard (`docs/main-fuse.md`) holds the hour to the planned peak live,
   for load the forecast missed (without Remote Dispatch only where the action has a
   target).

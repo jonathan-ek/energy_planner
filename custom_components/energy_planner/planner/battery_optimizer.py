@@ -74,6 +74,7 @@ remaining days are alike); `Plan.power_cost` is the real increase.
 """
 
 from collections.abc import Mapping, Sequence
+from collections import Counter
 import dataclasses
 import datetime as dt
 from itertools import pairwise
@@ -1100,11 +1101,15 @@ def _tighten_targets(
 
     The search caps each quarter at its level, but only the hour's planned mean is
     paid: a level raised at no cost would let grid charging use it. So each
-    quarter's target is at most its planned import plus what the hour's budget
-    (the planned peak, or the hour's planned mean if higher) leaves of the hour's
-    plan. Only the published targets change, not the plan.
+    quarter's target is at most its planned import plus its share of what the
+    hour's budget (the planned peak, or the hour's planned mean if higher) leaves of
+    the hour's plan, shared evenly by the hour's quarters in the plan, so the hour
+    keeps the budget with every quarter at its target. A quarter that takes more
+    than planned leaves less for the next re-plan. Only the published targets
+    change, not the plan.
     """
     planned = _hourly(starts, best.grid_import)
+    quarters = Counter(hour_start(start) for start in starts)
     for index, keys in enumerate(quarter_keys):
         hour = hour_start(starts[index])
         before = history.get(hour, 0.0)
@@ -1115,7 +1120,9 @@ def _tighten_targets(
                 max(best.peaks[key][1] - PEAK_MARGIN_KW, before + planned[hour])
                 - before
             )
-            slack = max(budget_kwh - planned[hour], 0.0)
+            # Shared by the hour's quarters: each with all of it let the quarters
+            # together import the planned peak plus 4 x the slack (Dec 2026 audit)
+            slack = max(budget_kwh - planned[hour], 0.0) / quarters[hour]
             cap = (best.grid_import[index] + slack) / QUARTER_HOURS
             for series in (best.targets, best.peak_levels):
                 if (value := series[index]) is not None:

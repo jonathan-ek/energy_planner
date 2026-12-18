@@ -189,7 +189,7 @@ class TestPowerCharge:
         assert idle.power_cost == pytest.approx(0.0)
 
     def assert_targets_keep_the_budget(self, plan, starts, history):
-        """Assert each charged quarter's target plus the hour's other import fits."""
+        """Assert the charged quarters' targets keep the hour's budget, also all."""
         ((_, after),) = plan.peaks.values()
         hourly: dict[dt.datetime, list[int]] = {}
         for index, start in enumerate(starts):
@@ -208,6 +208,9 @@ class TestPowerCharge:
                 others = planned - plan.grid_import[i]
                 assert plan.targets[i] * 0.25 + others <= budget + 1e-9
                 assert plan.peak_levels[i] * 0.25 + others <= budget + 1e-9
+            # Also with every quarter of the hour at its target
+            for series in (plan.targets, plan.peak_levels):
+                assert sum(series[i] * 0.25 for i in indexes) <= budget + 1e-9
 
     def tightened(self, *args, **kwargs):
         """Return the plan, asserting the tightening changed only the targets.
@@ -250,7 +253,8 @@ class TestPowerCharge:
         assert set(plan.targets[6 * 4 :]) == {11.0}
         assert set(plan.peak_levels[6 * 4 :]) == {None}
         # A load spike (8 kW) raises the level to 9 kW at no cost, the hour stays at
-        # 4.7 kWh: the other quarters keep to the 5 kW peak (0.25 kWh to spare)
+        # 4.7 kWh: the quarters share the 0.25 kWh to spare (0.0625 each), so the
+        # hour keeps the 5 kW peak with all four at their targets
         plan = self.tightened(
             STARTS[:8],
             [1000.0] * 8,
@@ -262,8 +266,8 @@ class TestPowerCharge:
         )
         self.assert_targets_keep_the_budget(plan, STARTS[:8], history)
         assert plan.peaks["0:2026-01"] == (5.0, 5.0)
-        assert plan.targets[:4] == pytest.approx([4.6, 4.6, 4.6, 8.95])
-        assert plan.peak_levels[:3] == pytest.approx([4.6, 4.6, 4.6])
+        assert plan.targets[:4] == pytest.approx([3.85, 3.85, 3.85, 8.25])
+        assert plan.peak_levels[:3] == pytest.approx([3.85, 3.85, 3.85])
         # Started at 05:30 with 4 kWh imported, flat prices (only the load): the
         # rest of the hour has 0.95 kWh, 0.5 for the load, so 0.45 to spare (2.8 kW
         # each); the level's even share of the 0.95 kWh is lower still
