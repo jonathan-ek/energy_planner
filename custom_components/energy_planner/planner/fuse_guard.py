@@ -15,11 +15,12 @@ is `number.energy_planner_main_fuse`, the margin `number.energy_planner_fuse_mar
 
 The peak guard (`fuse.peak_budget`, `fuse.peak_limit`) runs whenever the tariff has
 an import power charge, with or without a fuse: the hour's import so far is the
-live `grid_import_sensor` counter (kWh, the lowest of a list of meters) minus its
-value at the hour's start, taken at the first reading of each hour (UTC). After a
-restart or a silent counter that value comes from the 5-minute statistics instead
-(`_async_hour_start`), together with the month's hourly import for when there is
-no plan (`battery_plan._hourly_import`); until then there is no peak limit.
+live `grid_import_sensor` counter (kWh; of a list of meters the highest trusted
+one) minus its value at the hour's start, taken at the first reading of each hour
+(UTC). After a restart or a silent counter that value comes from the 5-minute
+statistics instead (`_async_hour_start`), together with the month's hourly import
+for when there is no plan (`battery_plan._hourly_import`); until then the peak
+limit is the budget's own rate (`_hour_import`, `_peak`).
 
 The result is in `hass.data[DOMAIN]["fuse_guard"]` (None without a guard), published
 by `sensor.energy_planner_fuse_guard`; the inverter script and the car automation
@@ -434,16 +435,22 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
     battery, which then fed the car until empty (a car the plan did not see charges
     at full power: about 10 kW from the grid after, Dec 2026 audit). The room is the
     peak limit plus the PV (`forecast_pv_sensor`) less the house (`house_a`, without
-    the car and the inverter); the battery is not counted on for the car. Below the
-    charger's lowest current the car pauses (0). The charger reports its current
-    about once a minute and the meter every 10-20 s, so a car that just started
-    looks like house load: its setting not reported yet (`ev_unreported_a`) is
-    taken as the car's, or it would pause at once and wait 15 minutes to resume.
+    the car and the inverter); the battery is not counted on for a car the plan does
+    not have, but while a fresh plan covers now the room is at least the plan's car
+    power this quarter (the plan has the battery cover it: capped, the battery idled
+    and the car got about half its energy). Below the charger's lowest current the
+    car pauses (0). The charger reports its current about once a minute and the
+    meter every 10-20 s, so a car that just started looks like house load: its
+    setting not reported yet (`ev_unreported_a`) is taken as the car's, or it would
+    pause at once and wait 15 minutes to resume; not while the guard's last current
+    was 0 (paused, the car draws nothing and the house's load was taken as the car's,
+    so every 15 minutes the car was raised and drew 11 kW until paused again).
     """
     current = guard.get("ev_current_a")
     if current is None or "house_a" not in guard or "peak_limit_kw" not in guard:
         return
-    config = hass.data[DOMAIN]["config"]
+    data = hass.data[DOMAIN]
+    config = data["config"]
     pv_kw = settings.reading(
         hass,
         settings.get(config, "forecast_pv_sensor"),
@@ -452,9 +459,13 @@ def _car_within_peak(hass: HomeAssistant, guard: dict, now: dt.datetime) -> None
         now=now,
     )
     phases = len(guard["house_a"])
-    unreported_a = guard.get("ev_unreported_a", 0.0)
+    paused = (data.get("fuse_guard") or {}).get("ev_current_a") == 0
+    unreported_a = 0.0 if paused else guard.get("ev_unreported_a", 0.0)
     house_w = (sum(guard["house_a"]) - phases * unreported_a) * fuse.VOLTAGE
     room_w = (guard["peak_limit_kw"] + (pv_kw or 0.0)) * 1000 - house_w
+    plan = data.get("plan")
+    if plan is not None and plan.ev is not None and not plan.is_stale(now):
+        room_w = max(room_w, (plan.value_at(now, plan.ev.power_kw) or 0.0) * 1000)
     room_a = math.floor(room_w / (phases * fuse.VOLTAGE) + 1e-9)
     if room_a < current:
         guard["ev_current_a"] = room_a if room_a >= fuse.EV_MIN_A else 0
@@ -488,25 +499,32 @@ def update_guard(hass: HomeAssistant) -> None:
     except Exception:
         _LOGGER.exception("Peak guard failed")
         peak = None
+    reused = False
     if config is not None and part is None:
         if peak is None:
             return
         saved = data.get("fuse_guard_fuse")
         part = saved[0] if saved and now - saved[1] <= MAX_AGE else None
+        reused = part is not None
     guard, offset = (dict(part[0]), part[1]) if part is not None else ({}, 0.0)
-    if part is None and config is not None:
+    if config is not None and (part is None or reused):
         # No fuse reading (the HAN meter gone): the inverter's own meter, shifted by
-        # the last offset to it, for the grid (the heat pump's shedding) and for its
-        # limit. shortcut: a snapshot of a noisy offset (-1.1 to +0.8 kW at the
+        # the last offset to it, for the grid (the heat pump's shedding) and, once
+        # the fuse's last values are dropped, for its limit. A reused part's grid is
+        # dropped: frozen above the limit, `_peak_risk` would add it up to a false
+        # `over`. shortcut: a snapshot of a noisy offset (-1.1 to +0.8 kW at the
         # owner's), only applied when the inverter's meter reads lower, so the
         # limit errs low; upgrade to a mean offset if it sheds too eagerly.
         saved = data.get("fuse_guard_fuse")
-        offset = max(saved[0][1], 0.0) if saved else 0.0
+        shift = max(saved[0][1], 0.0) if saved else 0.0
+        if part is None:
+            offset = shift
+        guard.pop("grid_kw", None)
         meter_kw = settings.reading(
             hass, config.inverter_grid_power_sensor, unit="kW", max_age=MAX_AGE, now=now
         )
         if meter_kw is not None:
-            guard["grid_kw"] = round(meter_kw + offset, 2)
+            guard["grid_kw"] = round(meter_kw + shift, 2)
     if peak is not None:
         guard.update(peak)
         guard["grid_limit_kw"] = min(

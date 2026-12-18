@@ -123,7 +123,10 @@ charge, with or without a fuse:
   limit does not cap the battery, and an error in either part leaves the other
   working. Peak-only with `inverter_grid_power_sensor`, `grid_kw` is that meter plus
   the last offset to it, and the limit is shifted by that offset when positive (the
-  inverter's meter reading lower), so the heat pump can still be shed.
+  inverter's meter reading lower), so the heat pump can still be shed. While the
+  fuse's last values are kept, their `grid_kw` is not: frozen above the limit it
+  would add up to a false `over` within a minute; the inverter's meter (plus the
+  offset when positive) gives it instead, if configured.
 - `peak_limit_kw` = what is left of the budget / the hours left in the hour, but at
   least a quarter (0 once over it): in the last quarter the limit is what is left x 4
   kW, still safe (the rest of the hour at it imports less than what is left) but no
@@ -138,11 +141,19 @@ charge, with or without a fuse:
   (`house_a`, without the car and the inverter), paused below 6 A: the fuse part
   raises the car to the fuse's room and the peak limit only capped the battery, which
   then fed the car until empty (a car the plan does not see, its need unknown,
-  charges at full power, Dec 2026 audit). The battery is not counted on for the car.
-  A car whose current is not reported yet (below 6 A) is taken to draw its setting
-  (attribute `ev_unreported_a`, what `house_a` then counts as the house's): else a
-  car that just started looked like house load for about a minute and was paused at
-  once, to resume 15 minutes later (`fuse.smooth`).
+  charges at full power, Dec 2026 audit). The battery is not counted on for a car
+  the plan does not have (no fresh plan, or none for the car); while a fresh plan
+  covers now, the room is at least the plan's car power for the quarter
+  (`EvPlan.power_kw`), since the plan has the battery cover the rest: capped to the
+  peak limit, the battery idled and an 11 kW car planned at a 6 kW peak got about
+  half its energy. A car whose current is not reported yet (below 6 A) is taken to
+  draw its setting (attribute `ev_unreported_a`, what `house_a` then counts as the
+  house's): else a car that just started looked like house load for about a minute
+  and was paused at once, to resume 15 minutes later (`fuse.smooth`). Not while the
+  guard's last `ev_current_a` was 0: the paused car draws nothing (the automation
+  turns the switch off and leaves the setting at 16 A), so the house's load was
+  taken as the car's, and every 15 minutes the car was raised to 16 A and drew
+  11 kW for a minute or two before it paused again, `over` each time.
 - Peak at risk (`peak_at_risk`): `over` once the grid (`grid_kw`) has imported
   0.02 kWh above `peak_limit_kw` this hour, net of what it stayed below it since and
   floored at 0 (1 kW over for 1.2 minutes; summed, so a grid swinging persistently

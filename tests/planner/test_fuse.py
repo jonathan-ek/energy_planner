@@ -822,10 +822,114 @@ async def test_peak_guard_keeps_a_car_not_reported_yet():
     guard = guard_at(hass, SAUNA)
     assert guard["ev_unreported_a"] == 6
     assert guard["ev_current_a"] == 6
+    # Still not reported a moment later (the guard's last current 6, not a pause)
+    assert guard_at(hass, SAUNA)["ev_current_a"] == 6
     # Reported: the same
     for n in (1, 2, 3):
         states[f"sensor.ev{n}"] = state(6.0, "A", SAUNA)
     assert guard_at(hass, SAUNA)["ev_current_a"] == 6
+
+
+def car_hass(plan, **readings):
+    """Return a hass with a 1 kW house, a 16 A charger and the car, and its states."""
+    config = {
+        "main_fuse": 25,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+        "ev_phase_current_sensors": ["sensor.ev1", "sensor.ev2", "sensor.ev3"],
+        "ev_charger_current_number": "number.ev",
+        "forecast_pv_sensor": "sensor.pv",
+    }
+    states: dict[str, Any] = {}
+    set_car(states, SAUNA, **readings)
+    return peak_hass(states, config, plan), states
+
+
+def set_car(states, moment, *, car_a, imported):
+    """Set the 1 kW house plus the car at `car_a` and the hour's import at `moment`."""
+    for n in (1, 2, 3):
+        states[f"sensor.l{n}"] = state(
+            1 / 3 + car_a * fuse.VOLTAGE / 1000, "kW", moment
+        )
+        states[f"sensor.ev{n}"] = state(float(car_a), "A", moment)
+    states["sensor.counter"] = state(1000.0 + imported, "kWh", moment)
+    states["number.ev"] = state(16.0, "A", moment)
+    states["sensor.pv"] = state(0.0, "kW", moment)
+
+
+# The owner's 1.77 kW day peak: a 1.77 kW limit at the planned rate all hour
+TIGHT = ({**PEAKS[0], "planned_kw": 1.82}, PEAKS[1])
+
+
+def tight_import(moment):
+    """Return the kWh imported by `moment` at the tight hour's 1.77 kW."""
+    return 1.77 * (moment - SAUNA.replace(minute=0)).total_seconds() / 3600
+
+
+async def test_peak_guard_keeps_a_paused_car_paused():
+    """Test that a car the guard paused is not taken to draw its setting.
+
+    Paused, the charger's switch is off and its setting stays 16 A: the house's
+    1 kW was taken as the car's, room 17 A, and every 15 minutes the car got 16 A.
+    """
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=TIGHT)
+    hass, states = car_hass(plan, car_a=16, imported=tight_import(SAUNA))
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    assert guard_at(hass, SAUNA)["ev_current_a"] == 0
+    for minutes in (1, 16, 31):
+        moment = SAUNA + dt.timedelta(minutes=minutes)
+        set_car(states, moment, car_a=0, imported=tight_import(moment))
+        guard = guard_at(hass, moment)
+        assert guard["ev_unreported_a"] == 16
+        assert guard["ev_current_a"] == 0
+
+
+async def test_peak_guard_gives_the_car_the_plans_power():
+    """Test the car at the plan's power (the battery covering it), and only then."""
+    hour = SAUNA.replace(minute=0)
+    car = dataclasses.replace(
+        make_plan(hour, size=8, ev_power_kw=[3 * CAR_KW] * 8), peaks=TIGHT
+    )
+    hass, _ = car_hass(car, car_a=16, imported=tight_import(SAUNA))
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    assert guard_at(hass, SAUNA)["ev_current_a"] == 16
+    # A plan without the car, or a stale one: capped to the peak limit, paused
+    stale = dataclasses.replace(car, finished=hour - dt.timedelta(minutes=20))
+    no_car = dataclasses.replace(make_plan(hour, size=8), peaks=TIGHT)
+    for plan in (no_car, stale):
+        hass.data[DOMAIN]["plan"] = plan
+        del hass.data[DOMAIN]["fuse_guard_smoothing"]
+        assert guard_at(hass, SAUNA)["ev_current_a"] == 0
+
+
+async def test_peak_guard_does_not_add_up_a_reused_grid():
+    """Test that the fuse's last values within MAX_AGE do not count a frozen grid."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        **{f"sensor.l{n}": state(2.5, "kW", SAUNA) for n in (1, 2, 3)},
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+    }
+    config = {
+        "main_fuse": 25,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    assert guard_at(hass, SAUNA)["grid_kw"] == pytest.approx(7.5)
+    # The HAN meter gone: 7.5 kW against 5.28 would be `over` within a minute
+    minute = SAUNA + dt.timedelta(minutes=1)
+    states["sensor.l2"] = state("unavailable", reported=minute)
+    states["sensor.counter"] = state(1002.3, "kWh", minute)
+    guard = guard_at(hass, minute)
+    assert "room_a" in guard
+    assert "grid_kw" not in guard
+    assert "peak_at_risk" not in guard
 
 
 async def test_peak_guard_starts_each_hour_afresh():
