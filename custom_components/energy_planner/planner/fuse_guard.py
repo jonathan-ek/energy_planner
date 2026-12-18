@@ -527,6 +527,7 @@ def update_guard(hass: HomeAssistant) -> None:
         shift = max(saved[0][1], 0.0) if saved else 0.0
         if part is None:
             offset = shift
+            guard["inverter_meter_offset_kw"] = round(shift, 2)
         guard.pop("grid_kw", None)
         meter_kw = settings.reading(
             hass, config.inverter_grid_power_sensor, unit="kW", max_age=MAX_AGE, now=now

@@ -123,7 +123,9 @@ charge, with or without a fuse:
   limit does not cap the battery, and an error in either part leaves the other
   working. Peak-only with `inverter_grid_power_sensor`, `grid_kw` is that meter plus
   the last offset to it, and the limit is shifted by that offset when positive (the
-  inverter's meter reading lower), so the heat pump can still be shed. While the
+  inverter's meter reading lower), so the heat pump can still be shed; that shift is
+  published as `inverter_meter_offset_kw` (the follow script's stale-guard budget
+  subtracts it, as `grid_limit_kw` has it). While the
   fuse's last values are kept, their `grid_kw` is not: frozen above the limit it
   would add up to a false `over` within a minute; the inverter's meter (plus the
   offset when positive) gives it instead, if configured.

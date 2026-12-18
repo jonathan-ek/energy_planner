@@ -765,6 +765,8 @@ async def test_peak_guard_falls_back_to_the_inverter_meter():
     assert guard["grid_kw"] == pytest.approx(6.5)
     assert at_budget_rate(guard)
     assert guard["grid_limit_kw"] == pytest.approx(6.16 - 0.5, abs=0.06)
+    # Published for the follow script's stale-guard budget
+    assert guard["inverter_meter_offset_kw"] == pytest.approx(0.5)
 
 
 async def test_peak_guard_lowers_the_car():
