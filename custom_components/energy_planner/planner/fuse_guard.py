@@ -49,10 +49,10 @@ _LOGGER = logging.getLogger(__name__)
 MAX_AGE = dt.timedelta(seconds=120)
 # How often the hour's start is fetched again while it is not known
 HOUR_START_RETRY = dt.timedelta(minutes=1)
-# The grid above the peak limit this long (the battery does not hold it): the heat
-# pump off for the rest of the hour. Longer than the inverter script's minute.
-PEAK_OVER_TIME = dt.timedelta(minutes=2)
-PEAK_OVER_KW = 0.1
+# kWh imported above the peak limit in the hour (the battery does not hold it) for
+# the peak at risk: 1 kW over for 1.2 minutes, more than the inverter script's
+# minute of lag at a small step
+PEAK_OVER_KWH = 0.02
 
 
 def _fresh(hass: HomeAssistant, entity_ids: list[str], now) -> bool:
@@ -345,21 +345,61 @@ def _fuse_part(
     return limits, offset
 
 
+def _peak_risk(hass: HomeAssistant, guard: dict, now: dt.datetime) -> str | None:
+    """Return why the hour's peak is at risk, None if it is not (or not known).
+
+    - `over`: the grid (`grid_kw`) has imported `PEAK_OVER_KWH` above the peak limit
+      this hour: the battery does not hold it (empty, or the load beyond its power).
+      Summed, so a grid swinging around the limit still counts (a 2-minute run over
+      it restarted at each reading below, Dec 2026 audit).
+    - `battery`: the house (`house_a`) less the PV above the limit until the hour
+      ends needs more than the battery has above its shutdown SOC.
+    """
+    data = hass.data[DOMAIN]
+    limit = guard.get("peak_limit_kw")
+    hour = hour_start(now)
+    excess: dict[str, Any] | None = data.get("peak_excess")
+    if excess is None or excess["hour"] != hour:
+        excess = {"hour": hour, "kwh": 0.0, "at": now}
+    grid = guard.get("grid_kw")
+    if grid is not None and limit is not None and grid > limit:
+        step_h = min(now - excess["at"], MAX_AGE).total_seconds() / 3600
+        excess["kwh"] += (grid - limit) * step_h
+    excess["at"] = now
+    data["peak_excess"] = excess
+    if limit is None:
+        return None
+    if excess["kwh"] >= PEAK_OVER_KWH:
+        return "over"
+    config = data["config"]
+    battery = settings.battery(config)
+    soc = settings.reading(hass, battery.soc_sensor, max_age=MAX_AGE, now=now)
+    if "house_a" not in guard or soc is None:
+        return None
+    pv_kw = settings.reading(
+        hass,
+        settings.get(config, "forecast_pv_sensor"),
+        unit="kW",
+        max_age=MAX_AGE,
+        now=now,
+    )
+    house_kw = sum(guard["house_a"]) * fuse.VOLTAGE / 1000
+    left_h = (hour + dt.timedelta(hours=1) - now).total_seconds() / 3600
+    need_kwh = max(house_kw - (pv_kw or 0.0) - limit, 0.0) * left_h
+    available_kwh = max(soc - battery.shutdown_soc, 0.0) / 100 * battery.capacity_kwh
+    return "battery" if need_kwh > available_kwh else None
+
+
 def _heat_pump_off(data: dict, guard: dict, now: dt.datetime) -> None:
     """Turn the heat pump off for the rest of the hour while the peak is at risk.
 
-    At risk: the grid (the phases' net import) above the peak limit by more than
-    `PEAK_OVER_KW` for `PEAK_OVER_TIME`, i.e. the battery does not hold it (empty,
-    or the load beyond its power). Kept in `peak_heat_pump_off` (read by the heat
-    pump action) and published as `heat_pump_off_until`. Needs the phase sensors.
+    At risk: `peak_at_risk` (`_peak_risk`). Kept in `peak_heat_pump_off` (read by
+    the heat pump action) and published as `heat_pump_off_until`.
     """
     off = data.get("peak_heat_pump_off")
     if off is not None and now >= off:
         off = None
-    grid, limit = guard.get("grid_kw"), guard.get("peak_limit_kw")
-    if grid is None or limit is None or grid <= limit + PEAK_OVER_KW:
-        data.pop("peak_over_since", None)
-    elif now - data.setdefault("peak_over_since", now) >= PEAK_OVER_TIME:
+    if guard.get("peak_at_risk"):
         off = hour_start(now) + dt.timedelta(hours=1)
     data["peak_heat_pump_off"] = off
     if off is not None:
@@ -446,6 +486,8 @@ def update_guard(hass: HomeAssistant) -> None:
         guard["grid_limit_kw"] = min(
             guard.get("grid_limit_kw", peak["peak_limit_kw"]), peak["peak_limit_kw"]
         )
+    if (risk := _peak_risk(hass, guard, now)) is not None:
+        guard["peak_at_risk"] = risk
     _heat_pump_off(data, guard, now)
     _car_within_peak(hass, guard, now)
     if not guard:

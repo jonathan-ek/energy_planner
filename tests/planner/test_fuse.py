@@ -551,13 +551,13 @@ async def test_peak_guard_and_fuse_take_the_lower_limit():
 
 
 async def test_peak_guard_turns_the_heat_pump_off():
-    """Test the heat pump off for the hour once the grid stays above the limit."""
+    """Test the peak at risk and the heat pump off for the hour."""
     hour = SAUNA.replace(minute=0)
     plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
     states = {
-        "sensor.l1": state(2.0, "kW", SAUNA),
-        "sensor.l2": state(2.0, "kW", SAUNA),
-        "sensor.l3": state(2.0, "kW", SAUNA),
+        "sensor.l1": state(2.5, "kW", SAUNA),
+        "sensor.l2": state(2.5, "kW", SAUNA),
+        "sensor.l3": state(2.5, "kW", SAUNA),
         "sensor.counter": state(1002.2, "kWh", SAUNA),
     }
     config = {
@@ -568,19 +568,51 @@ async def test_peak_guard_turns_the_heat_pump_off():
     hass = peak_hass(states, config, plan)
     guard_at(hass, SAUNA)
     await run_tasks(hass, counter_at_hour=1000.0)
-    # 6 kW against the 5.28 kW limit: not yet, then after 2 minutes
+    # 7.5 kW against the 5.28 kW limit: not at once, after 2 minutes (0.07 kWh)
     assert "heat_pump_off_until" not in guard_at(hass, SAUNA)
     later = SAUNA + dt.timedelta(minutes=2)
     for entity_id in ("sensor.l1", "sensor.l2", "sensor.l3"):
-        states[entity_id] = state(2.0, "kW", later)
-    states["sensor.counter"] = state(1002.2, "kWh", later)
+        states[entity_id] = state(2.5, "kW", later)
+    states["sensor.counter"] = state(1002.4, "kWh", later)
     guard = guard_at(hass, later)
     end = hour + dt.timedelta(hours=1)
+    assert guard["peak_at_risk"] == "over"
     assert guard["heat_pump_off_until"] == end.isoformat()
     assert hass.data[DOMAIN]["peak_heat_pump_off"] == end
     # Kept for the hour while the battery holds the limit again
     states["sensor.l1"] = state(0.5, "kW", later)
     assert guard_at(hass, later)["heat_pump_off_until"] == end.isoformat()
+
+
+async def test_peak_at_risk_when_the_battery_will_not_last():
+    """Test the warning when the house above the limit needs more than the battery."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    # The house at 8 kW, the battery covering 2.7 kW above the 5.28 kW limit
+    states = {
+        "sensor.l1": state(1.76, "kW", SAUNA),
+        "sensor.l2": state(1.76, "kW", SAUNA),
+        "sensor.l3": state(1.76, "kW", SAUNA),
+        "sensor.inverter": state(2720, "W", SAUNA),
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+        "sensor.soc": state(15.0, "%", SAUNA),
+    }
+    config = {
+        "main_fuse": 20,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+        "inverter_ac_power_sensor": "sensor.inverter",
+        "battery_soc_sensor": "sensor.soc",
+        "battery_capacity": 25600,
+        "battery_shutdown_soc": 10,
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    # 2.7 kW for 45 minutes = 2.0 kWh, 1.28 kWh above the shutdown SOC
+    assert guard_at(hass, SAUNA)["peak_at_risk"] == "battery"
+    states["sensor.soc"] = state(30.0, "%", SAUNA)
+    assert "peak_at_risk" not in guard_at(hass, SAUNA)
 
 
 async def test_peak_guard_retries_the_hour_start():

@@ -1,0 +1,31 @@
+# Notifies when the peak guard says the hour's power charge peak is at risk
+# (sensor.energy_planner_fuse_guard, attribute peak_at_risk, docs/main-fuse.md):
+#   over     the grid has already imported above the hour's limit: the battery does
+#            not hold it (empty, or the load beyond its power)
+#   battery  the house above the limit until the hour ends needs more than the
+#            battery has above its shutdown SOC
+# The guard already turns the heat pump off for the rest of the hour; a sauna or
+# another big load has to be turned off by hand. One notification per hour.
+alias: Varning effekttopp
+description: ""
+triggers:
+  - trigger: template
+    value_template: >-
+      {{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') is not none }}
+conditions: []
+actions:
+  - variables:
+      risk: "{{ state_attr('sensor.energy_planner_fuse_guard', 'peak_at_risk') }}"
+      limit: "{{ state_attr('sensor.energy_planner_fuse_guard', 'peak_limit_kw') }}"
+  - action: notify.mobile_app_pixel_8
+    data:
+      title: Effekttoppen i fara
+      message: >-
+        {% if risk == 'over' %}Nätet tar mer än timmens gräns ({{ limit }} kW): batteriet
+        räcker inte till.{% else %}Batteriet räcker inte timmen ut över gränsen
+        ({{ limit }} kW).{% endif %} Värmepumpen är avstängd; stäng av bastun eller
+        andra stora laster till nästa hel timme.
+  # At most one per hour: wait for the next hour before triggering again
+  - delay: >-
+      {{ (60 - now().minute) * 60 - now().second }}
+mode: single

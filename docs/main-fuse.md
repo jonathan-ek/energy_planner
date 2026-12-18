@@ -135,13 +135,17 @@ charge, with or without a fuse:
   raises the car to the fuse's room and the peak limit only capped the battery, which
   then fed the car until empty (a car the plan does not see, its need unknown,
   charges at full power, Dec 2026 audit). The battery is not counted on for the car.
-- Heat pump: when the grid (the phases' net import, attribute `grid_kw`) stays above
-  `peak_limit_kw` by more than 0.1 kW for 2 minutes, the battery does not hold the
-  limit (empty, or the load beyond its power), so `sensor.energy_planner_heat_pump_action`
-  turns a run `off` (source `peak`) until the hour ends (attribute
-  `heat_pump_off_until`). Two minutes, as the inverter script follows the limit once
-  a minute; an hour off costs little against 45 kr/kW. Needs the phase sensors (a
-  fuse); the owner's choice, 2026-12-18.
+- Peak at risk (`peak_at_risk`): `over` once the grid (`grid_kw`) has imported
+  0.02 kWh above `peak_limit_kw` this hour (1 kW over for 1.2 minutes; summed, so a
+  grid swinging around the limit still counts), i.e. the battery does not hold it
+  (empty, or the load beyond its power); `battery` while the house (`house_a`) less
+  the PV above the limit until the hour ends needs more than the battery has above
+  its shutdown SOC. Then `sensor.energy_planner_heat_pump_action` turns a run `off`
+  (source `peak`) until the hour ends (attribute `heat_pump_off_until`); an hour off
+  costs little against 45 kr/kW (the owner's choice, 2026-12-18), and
+  `examples/battery/peak_at_risk_alert_automation.yml` notifies the phone (a sauna
+  is not shed). `grid_kw` comes from the phases, or the inverter's meter while they
+  are silent.
 - Limits: in the last minutes the limit can swing to 0 after a heavy start (right
   while the battery can cover). Charges on the mean of several peaks or one per day
   are approximate (`planned_kw` is a mean, not a per-hour threshold); exact for
