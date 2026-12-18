@@ -609,10 +609,49 @@ async def test_peak_at_risk_when_the_battery_will_not_last():
     hass = peak_hass(states, config, plan)
     guard_at(hass, SAUNA)
     await run_tasks(hass, counter_at_hour=1000.0)
-    # 2.7 kW for 45 minutes = 2.0 kWh, 1.28 kWh above the shutdown SOC
-    assert guard_at(hass, SAUNA)["peak_at_risk"] == "battery"
-    states["sensor.soc"] = state(30.0, "%", SAUNA)
+    # 2.7 kW for 45 minutes = 2.0 kWh, 1.28 kWh above the shutdown SOC: at risk
+    # once it lasts (a heat pump's start is a moment)
     assert "peak_at_risk" not in guard_at(hass, SAUNA)
+
+    def at(moment, soc=15.0):
+        for entity_id, item in list(states.items()):
+            states[entity_id] = state(
+                item.state, item.attributes.get("unit_of_measurement"), moment
+            )
+        states["sensor.soc"] = state(soc, "%", moment)
+        return guard_at(hass, moment)
+
+    minute = dt.timedelta(minutes=1)
+    assert "peak_at_risk" not in at(SAUNA + 2 * minute)
+    assert at(SAUNA + 3 * minute)["peak_at_risk"] == "battery"
+    assert "peak_at_risk" not in at(SAUNA + 4 * minute, soc=30.0)
+    # Short again (the limit rises as the hour goes on): it must last again
+    assert "peak_at_risk" not in at(SAUNA + 5 * minute, soc=13.0)
+    assert "peak_at_risk" not in at(SAUNA + 7 * minute, soc=13.0)
+    assert at(SAUNA + 8 * minute, soc=13.0)["peak_at_risk"] == "battery"
+
+
+def test_peak_over_nets_the_time_below_the_limit():
+    """Test that a reading over at each load step does not add up over the hour."""
+    hass = peak_hass({})
+    second = dt.timedelta(seconds=1)
+    moment = SAUNA
+
+    def risk(grid_kw, seconds):
+        nonlocal moment
+        moment += seconds * second
+        guard = {"peak_limit_kw": 5.0, "grid_kw": grid_kw}
+        return fuse_guard._peak_risk(hass, guard, moment)
+
+    risk(4.8, 0)
+    for _ in range(5):
+        # An oven element: one 10 s reading 2.5 kW over before the battery follows
+        assert risk(7.5, 10) is None
+        for _ in range(3):
+            assert risk(4.8, 60) is None
+    # Persistently above: at risk
+    assert risk(6.0, 60) is None
+    assert risk(6.0, 60) == "over"
 
 
 async def test_peak_guard_retries_the_hour_start():

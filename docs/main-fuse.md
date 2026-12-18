@@ -140,11 +140,16 @@ charge, with or without a fuse:
   car that just started looked like house load for about a minute and was paused at
   once, to resume 15 minutes later (`fuse.smooth`).
 - Peak at risk (`peak_at_risk`): `over` once the grid (`grid_kw`) has imported
-  0.02 kWh above `peak_limit_kw` this hour (1 kW over for 1.2 minutes; summed, so a
-  grid swinging around the limit still counts), i.e. the battery does not hold it
-  (empty, or the load beyond its power); `battery` while the house (`house_a`) less
-  the PV above the limit until the hour ends needs more than the battery has above
-  its shutdown SOC. Then `sensor.energy_planner_heat_pump_action` turns a run `off`
+  0.02 kWh above `peak_limit_kw` this hour, net of what it stayed below it since and
+  floored at 0 (1 kW over for 1.2 minutes; summed, so a grid swinging persistently
+  above the limit still counts; netted, since with the battery holding the grid
+  just under the limit each load step is one 10 s reading over, about 0.007 kWh at
+  2.5 kW, and three oven cycles took the heat pump off for the hour), i.e. the
+  battery does not hold it (empty, or the load beyond its power); `battery` once the
+  house (`house_a`) less the PV above the limit until the hour ends has needed more
+  than the battery has above its shutdown SOC for 3 minutes (a heat pump's or an
+  oven's start is a moment: on one reading the heat pump starting each hour turned
+  itself off). Then `sensor.energy_planner_heat_pump_action` turns a run `off`
   (source `peak`) until the hour ends (attribute `heat_pump_off_until`); an hour off
   costs little against 45 kr/kW (the owner's choice, 2026-12-18), and
   `examples/battery/peak_at_risk_alert_automation.yml` notifies the phone (a sauna

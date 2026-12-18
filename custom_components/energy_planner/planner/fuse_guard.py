@@ -49,10 +49,13 @@ _LOGGER = logging.getLogger(__name__)
 MAX_AGE = dt.timedelta(seconds=120)
 # How often the hour's start is fetched again while it is not known
 HOUR_START_RETRY = dt.timedelta(minutes=1)
-# kWh imported above the peak limit in the hour (the battery does not hold it) for
-# the peak at risk: 1 kW over for 1.2 minutes, more than the inverter script's
-# minute of lag at a small step
+# kWh imported above the peak limit in the hour, less what the grid stayed below it
+# since (the battery does not hold it), for the peak at risk: 1 kW over for 1.2
+# minutes, more than the inverter script's minute of lag at a small step
 PEAK_OVER_KWH = 0.02
+# How long the battery must be short for the hour before the peak is at risk: a
+# heat pump's or an oven's start is a moment, not the rest of the hour
+PEAK_BATTERY_PERSIST = dt.timedelta(minutes=3)
 
 
 def _fresh(hass: HomeAssistant, entity_ids: list[str], now) -> bool:
@@ -349,11 +352,15 @@ def _peak_risk(hass: HomeAssistant, guard: dict, now: dt.datetime) -> str | None
     """Return why the hour's peak is at risk, None if it is not (or not known).
 
     - `over`: the grid (`grid_kw`) has imported `PEAK_OVER_KWH` above the peak limit
-      this hour: the battery does not hold it (empty, or the load beyond its power).
-      Summed, so a grid swinging around the limit still counts (a 2-minute run over
-      it restarted at each reading below, Dec 2026 audit).
-    - `battery`: the house (`house_a`) less the PV above the limit until the hour
-      ends needs more than the battery has above its shutdown SOC.
+      this hour, net of what it stayed below it since (floored at 0): the battery
+      does not hold it (empty, or the load beyond its power). Summed, so a grid
+      swinging persistently above the limit still counts (a 2-minute run over it
+      restarted at each reading below, Dec 2026 audit); netted, so the one reading
+      over at each load step, with the battery holding the grid just under the
+      limit, does not add up over the hour.
+    - `battery`: for `PEAK_BATTERY_PERSIST`, the house (`house_a`) less the PV above
+      the limit until the hour ends needs more than the battery has above its
+      shutdown SOC.
     """
     data = hass.data[DOMAIN]
     limit = guard.get("peak_limit_kw")
@@ -362,20 +369,34 @@ def _peak_risk(hass: HomeAssistant, guard: dict, now: dt.datetime) -> str | None
     if excess is None or excess["hour"] != hour:
         excess = {"hour": hour, "kwh": 0.0, "at": now}
     grid = guard.get("grid_kw")
-    if grid is not None and limit is not None and grid > limit:
+    if grid is not None and limit is not None:
         step_h = min(now - excess["at"], MAX_AGE).total_seconds() / 3600
-        excess["kwh"] += (grid - limit) * step_h
+        excess["kwh"] = max(excess["kwh"] + (grid - limit) * step_h, 0.0)
     excess["at"] = now
     data["peak_excess"] = excess
+    short = limit is not None and _battery_short(hass, guard, limit, now)
+    since = (data.get("peak_battery_short") or now) if short else None
+    data["peak_battery_short"] = since
     if limit is None:
         return None
     if excess["kwh"] >= PEAK_OVER_KWH:
         return "over"
-    config = data["config"]
+    if since is not None and now - since >= PEAK_BATTERY_PERSIST:
+        return "battery"
+    return None
+
+
+def _battery_short(hass: HomeAssistant, guard: dict, limit: float, now) -> bool:
+    """Return whether the battery can not cover the house above `limit` this hour.
+
+    The house (`house_a`) less the PV above the limit until the hour ends against
+    the battery's energy above its shutdown SOC; False while either is not known.
+    """
+    config = hass.data[DOMAIN]["config"]
     battery = settings.battery(config)
     soc = settings.reading(hass, battery.soc_sensor, max_age=MAX_AGE, now=now)
     if "house_a" not in guard or soc is None:
-        return None
+        return False
     pv_kw = settings.reading(
         hass,
         settings.get(config, "forecast_pv_sensor"),
@@ -384,10 +405,10 @@ def _peak_risk(hass: HomeAssistant, guard: dict, now: dt.datetime) -> str | None
         now=now,
     )
     house_kw = sum(guard["house_a"]) * fuse.VOLTAGE / 1000
-    left_h = (hour + dt.timedelta(hours=1) - now).total_seconds() / 3600
+    left_h = (hour_start(now) + dt.timedelta(hours=1) - now).total_seconds() / 3600
     need_kwh = max(house_kw - (pv_kw or 0.0) - limit, 0.0) * left_h
     available_kwh = max(soc - battery.shutdown_soc, 0.0) / 100 * battery.capacity_kwh
-    return "battery" if need_kwh > available_kwh else None
+    return need_kwh > available_kwh
 
 
 def _heat_pump_off(data: dict, guard: dict, now: dt.datetime) -> None:
