@@ -236,10 +236,18 @@ if (
     and (dt_util.now() - checked).total_seconds() < GUARD_MAX_AGE
 ):
     guard_limit = int(guard_kw * 10) * 100
-elif guard is not None and guard.attributes.get("peak_budget_kw") is not None:
+elif (
+    checked is not None
+    and guard.attributes.get("peak_budget_kw") is not None
+    # Only this hour's (UTC hours, as the guard's): a night budget is not the day's
+    and checked.timestamp() // 3600 == dt_util.now().timestamp() // 3600
+):
     # An old guard (the integration not updating it): its hour's budget as the rate,
-    # which keeps the hour within it, rather than no limit (Dec 2026 audit)
-    guard_limit = int(guard.attributes["peak_budget_kw"] * 10) * 100
+    # which keeps the hour within it, rather than no limit (Dec 2026 audit); shifted
+    # by the inverter meter's offset, as grid_limit_kw is
+    budget = guard.attributes["peak_budget_kw"]
+    budget -= guard.attributes.get("inverter_meter_offset_kw") or 0
+    guard_limit = int(max(budget, 0) * 10) * 100
 # The lowest of the plan's target and the guard's limit, in every state
 limits = [w for w in (target_limit, guard_limit) if w is not None]
 grid_limit = min(limits) if limits else None
@@ -423,7 +431,10 @@ elif state == "charge" and soc is not None:
     else:
         charge = (current, soc)
 elif state == "pause":
-    if target_limit is not None and PEAK_SHAVING_HOLD:
+    # The reserve without a plan has no target: the guard's limit, or nothing
+    # would shave (a manual pause keeps its charge window, see the top)
+    reserve = attributes.get("reserve") and grid_limit is not None
+    if (target_limit is not None or reserve) and PEAK_SHAVING_HOLD:
         # Keep the battery, it only covers the load above the import target (and
         # the guard's limit; without a target the charge window below). The
         # baseline is kept HOLD_SOC_MARGIN below the battery's SOC, so it does not

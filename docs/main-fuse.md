@@ -53,7 +53,7 @@ three-phase and balanced: the car charger's current and the battery's grid charg
   `grid_limit_kw`, `ev_current_a` (None without `ev_charger_current_number`), `phase_a`,
   `house_a`, `over_a`, `updated`, and the peak guard's below.
 - `examples/battery/follow_battery_action.py` limits the import to the lowest of the
-  import target and `grid_limit_kw` (a guard older than 2 min gives its `peak_budget_kw`, the hour's budget rate, or nothing without a peak part) and its automation triggers on it; `follow_ev_action_automation.yml` sets
+  import target and `grid_limit_kw` (a guard older than 2 min gives its `peak_budget_kw`, the hour's budget rate, less `inverter_meter_offset_kw` as `grid_limit_kw` is, while it was computed in the current hour: a guard hung in a night hour would cap the day at the night's 4.45 kW against 1.77; else, or without a peak part, nothing) and its automation triggers on it; `follow_ev_action_automation.yml` sets
   the charger's current and pauses at 0. With Remote Dispatch: the plan's `charge`
   and manual `charge` slots get it as `import_limit_watts` (a manual charge is
   guarded too, the owner's choice, 2026-11-29) and, since `battery_charge` never
@@ -69,7 +69,9 @@ three-phase and balanced: the car charger's current and the battery's grid charg
   the limit too. Without it the guard applies only where there is an import target
   (peak shaving at the lower of the two): the peak shaving numbers are written to
   flash and the guard's limit changes often, so a `pause` without a target keeps its
-  charge window at 0 A and a manual charge slot its charge window, both unguarded. Not covered: `self_use`/`discharge` (the battery
+  charge window at 0 A and a manual charge slot its charge window, both unguarded;
+  the reserve without a plan (a `pause` with `reserve` and no target, rare) peak
+  shaves at the guard's limit as a hold does, or nothing would shave there. Not covered: `self_use`/`discharge` (the battery
   already covers the load). Peak shaving does not limit the S6-EH3P's grid charging
   (see `docs/battery-plan.md`), so the cap only works with the script's Remote
   Dispatch, which the parents' firmware lacks so far.
