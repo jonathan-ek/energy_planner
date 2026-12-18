@@ -11,10 +11,14 @@ from homeassistant.util import dt as dt_utils
 SCRIPT = Path(__file__).parent.parent / "examples/battery/follow_battery_action.py"
 NOW = dt.datetime(2026, 12, 18, 7, 5, tzinfo=ZoneInfo("Europe/Stockholm"))
 PEAK_GRID_POWER = "number.solis_s6_eh1p_peak_max_usable_grid_power"
+PEAK_BASELINE_SOC = "number.solis_s6_eh1p_peak_baseline_soc"
 
 
-def run(action: dict, guard: dict) -> dict:
-    """Run the script (without DISPATCH) and return the numbers it set."""
+def run(action: dict, guard: dict, **entities: str) -> dict:
+    """Run the script (without DISPATCH) and return the numbers it set.
+
+    `entities`: other states by entity id with `__` for the dot.
+    """
     states = {
         "sensor.energy_planner_battery_action": SimpleNamespace(
             state=action.pop("state"), attributes=action
@@ -24,6 +28,8 @@ def run(action: dict, guard: dict) -> dict:
         ),
         "sensor.solis_s6_solis_battery_soc": SimpleNamespace(state="50", attributes={}),
     }
+    for key, value in entities.items():
+        states[key.replace("__", ".")] = SimpleNamespace(state=value, attributes={})
     hass = MagicMock()
     # Every other entity: a time window off, a switch off, a number unknown
     hass.states.get = lambda entity_id: states.get(
@@ -64,3 +70,17 @@ def test_the_reserve_without_a_plan_shaves_at_the_guard_limit():
     guard = {"grid_limit_kw": 3.0, "updated": NOW.isoformat()}
     action = {"state": "pause", "soc": 30, "reserve": True}
     assert run(action, guard)[PEAK_GRID_POWER] == 3000
+
+
+def test_the_reserve_keeps_its_baseline_without_a_soc():
+    """Test that a missing SOC (read as 0) does not lower the baseline to empty."""
+    guard = {"grid_limit_kw": 3.0, "updated": NOW.isoformat()}
+    action = {"state": "pause", "soc": 30, "reserve": True}
+    numbers = run(
+        action,
+        guard,
+        number__solis_s6_eh1p_peak_baseline_soc="40",
+        sensor__solis_s6_solis_battery_soc="unavailable",
+    )
+    assert PEAK_BASELINE_SOC not in numbers
+    assert numbers[PEAK_GRID_POWER] == 3000

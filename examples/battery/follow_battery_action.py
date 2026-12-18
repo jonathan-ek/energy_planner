@@ -438,9 +438,10 @@ elif state == "pause":
         # Keep the battery, it only covers the load above the import target (and
         # the guard's limit; without a target the charge window below). The
         # baseline is kept HOLD_SOC_MARGIN below the battery's SOC, so it does not
-        # charge from the grid; it is only lowered, not raised.
+        # charge from the grid; it is only lowered, not raised, and only with a
+        # SOC (0: unknown, which would empty the reserve).
         baseline = int(get_float(PEAK_BASELINE_SOC, 100.0))
-        if baseline > battery_soc - HOLD_SOC_MARGIN:
+        if battery_soc and baseline > battery_soc - HOLD_SOC_MARGIN:
             baseline = int(battery_soc) - HOLD_SOC_MARGIN
         peak = (grid_limit, baseline)
     else:

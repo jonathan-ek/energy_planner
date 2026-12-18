@@ -255,7 +255,7 @@ with it off, self-use. An inverter script follows the action sensor
   shaving (`examples/battery/follow_battery_action.py`; works while no time-of-use window is
   active): `number.solis_s6_eh1p_peak_max_usable_grid_power` = the import target, and
   `number.solis_s6_eh1p_peak_baseline_soc` = the SOC to charge to (for `hold` at most
-  the live SOC, so it does not charge from the grid). Below the max grid power the
+  the live SOC, so it does not charge from the grid; kept while the SOC is unknown). Below the max grid power the
   inverter charges up to the baseline; above it the battery covers the load. The
   S6-EH3P does not keep to the max grid power while charging (19 kW from the grid with
   it at 7.8 kW, Oct 2026), so with `DISPATCH = True` the script runs every mode
