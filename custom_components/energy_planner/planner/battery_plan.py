@@ -38,6 +38,39 @@ FULL_SOC = 99
 METER_MAX_AGE = dt.timedelta(minutes=5)
 
 
+def trusted_counters(
+    hass: HomeAssistant, meters: list[str], now: dt.datetime, max_age: dt.timedelta
+) -> list[str]:
+    """Return the meter counters whose live value can be trusted now.
+
+    A counter last reported within `max_age`, or any counter while the phase
+    sensors (`grid_phase_import_sensors` / `_export_sensors`, the same meter's
+    telegrams, e.g. the HAN port's) are: MQTT does not write an unchanged value, so
+    a counter that stands still because nothing is imported looks old while its
+    meter is alive. shortcut: assumes the phases and the counters come from one
+    meter; a second counter that freezes alone is still trusted, which only
+    under-counts it, and the highest counts live.
+    """
+    config = hass.data[DOMAIN]["config"]
+    phases = [
+        *(settings.get(config, "grid_phase_import_sensors") or []),
+        *(settings.get(config, "grid_phase_export_sensors") or []),
+    ]
+    alive = any(
+        (state := hass.states.get(entity_id)) is not None
+        and now - state.last_reported <= max_age
+        for entity_id in phases
+    )
+    return [
+        meter
+        for meter in meters
+        if settings.reading(hass, meter) is not None
+        and (
+            alive or settings.reading(hass, meter, max_age=max_age, now=now) is not None
+        )
+    ]
+
+
 async def _hourly_import(
     hass: HomeAssistant, statistic_ids, start, end, max_kw: float = 0.0
 ):
@@ -56,10 +89,13 @@ async def _hourly_import(
     that stood still and resumed books the whole stop in one hour (the owner's HAN
     reader, 2026-12-18: 69 kWh), which would be the month's peak.
     The hour `end` is in has no hourly row yet: it holds the energy so far, from the
-    5-minute statistics up to `end`'s quarter (the plan's first), left out when the
-    row before the hour is missing (a gap), so a plan made mid-hour counts what the
-    hour already took. Also left out while a meter's live state is older than
-    `METER_MAX_AGE`: one that stands still reads 0 so far.
+    5-minute statistics up to `end`'s quarter (the plan's first), so a plan made
+    mid-hour counts what the hour already took. There the highest meter counts (an
+    under-count would leave the rest of the hour too much), of the meters whose
+    live counter is trusted (`trusted_counters`: one that stood still reads 0 so
+    far, 2026-12-16: 3.4 kW day peak against 1.77), that have the row before the
+    hour (a gap) and stay within the fuse's power over the time so far (a stop's
+    energy); left out without any, so each quarter only gets its share of the level.
     """
     if not statistic_ids:
         return {}
@@ -90,21 +126,19 @@ async def _hourly_import(
     )
     hourly = {h: min(source[h] for source in sources) for h in hours if h >= start}
     current, until = hour_start(end), quarter_start(end)
-    # A meter that stood still reads 0 so far: each re-plan would see the hour empty
-    # (2026-12-16: 3.4 kW day peak against 1.77). Left out, each quarter only gets
-    # its share of the level; a counter still while nothing is imported only shaves
-    # a little more.
-    if until > current >= start and all(
-        settings.reading(hass, statistic_id, max_age=METER_MAX_AGE, now=end) is not None
-        for statistic_id in ids
-    ):
+    live = (
+        trusted_counters(hass, ids, end, METER_MAX_AGE)
+        if until > current >= start
+        else []
+    )
+    if live:
         step = dt.timedelta(minutes=5)
         short = await get_instance(hass).async_add_executor_job(
             statistics_during_period,
             hass,
             current - step,  # the first row's previous one, as above
             until,
-            set(ids),
+            set(live),
             "5minute",
             {"energy": "kWh"},
             {"change"},
@@ -113,20 +147,23 @@ async def _hourly_import(
         # gap's energy from before it); later ones may lag (compiled after each
         # 5 minutes) or follow a gap within the hour, whose energy is the hour's
         first = (current - step).timestamp()
+        elapsed_h = (until - current).total_seconds() / 3600
         sums = []
-        for statistic_id in ids:
+        for statistic_id in live:
             rows = short.get(statistic_id, [])
             if any(row["start"] == first for row in rows):
-                sums.append(
-                    sum(
-                        change
-                        for row in rows
-                        if row["start"] > first
-                        and (change := row.get("change")) is not None
-                    )
+                kwh = sum(
+                    change
+                    for row in rows
+                    if row["start"] > first
+                    and (change := row.get("change")) is not None
                 )
-        if sums and len(sums) == len(ids):
-            hourly[current] = min(sums)
+                # Beyond what the fuse carries: a stop's energy (fuse_guard does the
+                # same live)
+                if not max_kw or kwh <= 1.5 * max_kw * elapsed_h + 0.05:
+                    sums.append(kwh)
+        if sums:
+            hourly[current] = max(sums)
     return {h: kwh for h, kwh in hourly.items() if not max_kw or kwh <= max_kw}
 
 

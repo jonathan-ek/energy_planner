@@ -37,7 +37,7 @@ from homeassistant.util import dt as dt_utils
 
 from ..const import DOMAIN
 from . import ev, fuse, settings
-from .battery_plan import _hourly_import, actions_now, car_status
+from .battery_plan import _hourly_import, actions_now, car_status, trusted_counters
 from .tariff import fuse_power
 from .timeline import hour_start
 from .utils import get_tariff
@@ -101,7 +101,8 @@ async def _async_hour_start(
 
     The counters from the 5-minute statistics' row before the hour: its `state` is
     the counter's last value before the hour (summing the hour's rows, as
-    `_hourly_import` does, stops at the last quarter start).
+    `_hourly_import` does, stops at the last quarter start). Only meters without a
+    start yet get one; a meter without the row stays without.
     """
     data = hass.data[DOMAIN]
     month_start = dt_utils.start_of_local_day(
@@ -114,7 +115,7 @@ async def _async_hour_start(
         hour,
         fuse_power(settings.number(data["config"], "main_fuse")),
     )
-    starts = None
+    starts = {}
     if counters:
         before = hour - dt.timedelta(minutes=5)
         stats = await get_instance(hass).async_add_executor_job(
@@ -127,8 +128,8 @@ async def _async_hour_start(
             {"energy": "kWh"},
             {"state"},
         )
-        values = [
-            next(
+        for meter in meters:
+            value = next(
                 (
                     row.get("state")
                     for row in stats.get(meter, [])
@@ -136,61 +137,82 @@ async def _async_hour_start(
                 ),
                 None,
             )
-            for meter in meters
-        ]
-        if None not in values:
-            starts = tuple(values)
+            if value is not None:
+                starts[meter] = value
     state = data.get("peak_hour")
     if state is None or state["hour"] != hour:
         return
     data["peak_history"] = history
-    if starts is not None and state["starts"] is None:
-        state["starts"] = starts
+    for meter, value in starts.items():
+        state["starts"].setdefault(meter, value)
+
+
+def _counters(hass: HomeAssistant, meters: list[str], now) -> dict[str, float]:
+    """Return the trusted meters' counters in kWh (`trusted_counters`)."""
+    return {
+        meter: value
+        for meter in trusted_counters(hass, meters, now, MAX_AGE)
+        if (value := settings.reading(hass, meter, unit="kWh")) is not None
+    }
 
 
 def _hour_import(hass: HomeAssistant, meters: list[str], now) -> float | None:
     """Return the kWh imported this hour so far, None while it is not known.
 
-    The counters' values at the hour's start are taken at their first reading in
-    the hour, if the last hour's reading is recent (else a gap's import would be
-    lost); otherwise, and after a restart, from the statistics (`_async_hour_start`,
-    tried again every `HOUR_START_RETRY` while the row is not there yet). With
-    several meters the highest import counts (a lagging meter under-counts, and
-    live that is the optimistic side); a meter below its start (reset) is left out.
+    Per meter: its value at the hour's start is taken at its first reading in the
+    hour, if its last hour's reading is recent (else a gap's import would be lost);
+    otherwise, and after a restart, from the statistics (`_async_hour_start`, tried
+    again every `HOUR_START_RETRY` while a meter has no start). The highest import
+    of the meters with a start and a trusted counter (`_counters`) counts: a lagging
+    or silent meter under-counts, and live that is the optimistic side. A meter
+    below its start (reset) or above the main fuse's power over the time so far (a
+    meter that stood still and resumed: 2026-12-18 the HAN counter jumped 69 kWh)
+    is left out.
     """
     data = hass.data[DOMAIN]
-    values = [
-        settings.reading(hass, meter, unit="kWh", max_age=MAX_AGE, now=now)
-        for meter in meters
-    ]
-    if not values or None in values:
+    if not meters:
         return None
-    counters = [value for value in values if value is not None]
+    counters = _counters(hass, meters, now)
     hour = hour_start(now)
-    state = data.get("peak_hour")
+    state: dict[str, Any] | None = data.get("peak_hour")
     if state is None or state["hour"] != hour:
-        continued = (
-            state is not None
-            and state["hour"] == hour - dt.timedelta(hours=1)
-            and now - state["seen"] <= MAX_AGE
-        )
-        state: dict[str, Any] = {
+        seen = state["seen"] if state is not None else {}
+        continued = state is not None and state["hour"] == hour - dt.timedelta(hours=1)
+        state = {
             "hour": hour,
-            "starts": tuple(counters) if continued else None,
+            "starts": {
+                meter: value
+                for meter, value in counters.items()
+                if continued and now - seen.get(meter, hour) <= MAX_AGE
+            },
             "tried": now,
+            "seen": {},
         }
         data["peak_hour"] = state
         hass.async_create_task(
-            _async_hour_start(hass, meters, hour, counters=not continued)
+            _async_hour_start(
+                hass, meters, hour, counters=len(state["starts"]) < len(meters)
+            )
         )
-    elif state["starts"] is None and now - state["tried"] >= HOUR_START_RETRY:
+    elif (
+        len(state["starts"]) < len(meters) and now - state["tried"] >= HOUR_START_RETRY
+    ):
         state["tried"] = now
         hass.async_create_task(_async_hour_start(hass, meters, hour, counters=True))
-    state["seen"] = now
-    if state["starts"] is None:
-        return None
-    deltas = [c - s for c, s in zip(counters, state["starts"], strict=True)]
-    return max((d for d in deltas if d >= 0), default=None)
+    for meter in counters:
+        state["seen"][meter] = now
+    fuse_kw = fuse_power(settings.number(data["config"], "main_fuse"))
+    elapsed_h = (now - hour).total_seconds() / 3600
+    deltas = [
+        delta
+        for meter, value in counters.items()
+        if meter in state["starts"]
+        and (delta := value - state["starts"][meter]) >= 0
+        # A fuse carries 1.5 times its rating for a while; 0.05 kWh for the
+        # counters' resolution and the first seconds of the hour
+        and (not fuse_kw or delta <= 1.5 * fuse_kw * elapsed_h + 0.05)
+    ]
+    return max(deltas, default=None)
 
 
 def _peak(hass: HomeAssistant, now: dt.datetime) -> dict | None:
@@ -377,6 +399,19 @@ def update_guard(hass: HomeAssistant) -> None:
         saved = data.get("fuse_guard_fuse")
         part = saved[0] if saved and now - saved[1] <= MAX_AGE else None
     guard, offset = (dict(part[0]), part[1]) if part is not None else ({}, 0.0)
+    if part is None and config is not None:
+        # No fuse reading (the HAN meter gone): the inverter's own meter, shifted by
+        # the last offset to it, for the grid (the heat pump's shedding) and for its
+        # limit. shortcut: a snapshot of a noisy offset (-1.1 to +0.8 kW at the
+        # owner's), only applied when the inverter's meter reads lower, so the
+        # limit errs low; upgrade to a mean offset if it sheds too eagerly.
+        saved = data.get("fuse_guard_fuse")
+        offset = max(saved[0][1], 0.0) if saved else 0.0
+        meter_kw = settings.reading(
+            hass, config.inverter_grid_power_sensor, unit="kW", max_age=MAX_AGE, now=now
+        )
+        if meter_kw is not None:
+            guard["grid_kw"] = round(meter_kw + offset, 2)
     if peak is not None:
         guard.update(peak)
         guard["grid_limit_kw"] = min(

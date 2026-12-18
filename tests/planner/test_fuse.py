@@ -618,6 +618,81 @@ async def test_peak_guard_takes_the_highest_meter():
     assert guard_at(hass, SAUNA)["hour_import_kwh"] == pytest.approx(1.0)
 
 
+async def test_peak_guard_leaves_out_a_jumped_meter():
+    """Test a meter that resumes with a stop's energy (2026-12-18: +69 kWh)."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        "sensor.counter": state(1069.0, "kWh", SAUNA),
+        "sensor.solis": state(502.2, "kWh", SAUNA),
+    }
+    config = {"main_fuse": 20, "grid_import_sensor": ["sensor.counter", "sensor.solis"]}
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    # The 5-minute rows: the HAN counter frozen at 1000 before the hour, Solis at 500
+    hass.data[DOMAIN]["peak_hour"]["starts"] = {
+        "sensor.counter": 1000.0,
+        "sensor.solis": 500.0,
+    }
+    assert guard_at(hass, SAUNA)["hour_import_kwh"] == pytest.approx(2.2)
+    # Only the jumped meter: the hour so far unknown, the budget's own rate
+    del states["sensor.solis"]
+    assert at_budget_rate(guard_at(hass, SAUNA))
+
+
+async def test_peak_guard_trusts_a_still_counter_while_its_meter_reports():
+    """Test a counter that MQTT does not rewrite while nothing is imported."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    late = SAUNA + dt.timedelta(minutes=10)
+    states = {
+        "sensor.l1": state(0.0, "kW", late),
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+    }
+    config = {"grid_phase_import_sensors": ["sensor.l1"]}
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    guard = guard_at(hass, late)
+    assert guard["hour_import_kwh"] == pytest.approx(2.2)
+    # The phases silent too: the counter is not trusted
+    states["sensor.l1"] = state(0.0, "kW", SAUNA)
+    assert at_budget_rate(guard_at(hass, late))
+
+
+async def test_peak_guard_falls_back_to_the_inverter_meter():
+    """Test the grid and the offset from the inverter's meter once the phases go."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        "sensor.l1": state(1.5, "kW", SAUNA),
+        "sensor.l2": state(1.5, "kW", SAUNA),
+        "sensor.l3": state(1.5, "kW", SAUNA),
+        "sensor.inverter_meter": state(4000, "W", SAUNA),
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+    }
+    config = {
+        "main_fuse": 20,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+        "inverter_grid_power_sensor": "sensor.inverter_meter",
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    assert guard_at(hass, SAUNA)["inverter_meter_offset_kw"] == pytest.approx(0.5)
+    # The HAN meter silent for 5 minutes: the inverter's meter plus the last offset
+    later = SAUNA + dt.timedelta(minutes=5)
+    states["sensor.inverter_meter"] = state(6000, "W", later)
+    del hass.data[DOMAIN]["fuse_guard_smoothing"]
+    guard = guard_at(hass, later)
+    assert "room_a" not in guard
+    assert guard["grid_kw"] == pytest.approx(6.5)
+    assert at_budget_rate(guard)
+    assert guard["grid_limit_kw"] == pytest.approx(6.16 - 0.5, abs=0.06)
+
+
 async def test_peak_guard_starts_each_hour_afresh():
     """Test that a tight hour's limit does not carry over into the next."""
     hour = SAUNA.replace(minute=0)
@@ -646,8 +721,9 @@ async def test_peak_guard_and_fuse_run_on_their_own():
         "sensor.counter": state(1002.2, "kWh", SAUNA),
     }
     config = {
-        "main_fuse": 6,
-        "fuse_margin": 0,
+        # 6 A of room; the counters are checked against the 20 A fuse's power
+        "main_fuse": 20,
+        "fuse_margin": 14,
         "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
     }
     hass = peak_hass(states, config, plan)

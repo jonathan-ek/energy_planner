@@ -91,23 +91,33 @@ charge, with or without a fuse:
   replan). A charge with neither, no plan and no hour of this month in its period
   known yet (the month's first hours, the statistics not fetched or failed, last
   month's history just after the rollover), has no peak limit rather than 0.
-- Hour import so far (`hour_import_kwh`): the live `grid_import_sensor` counter (kWh or
-  Wh, read within 2 min; a list: the highest meter's import, since a lagging meter
-  under-counts, leaving out a meter below its start, i.e. reset) minus its value at the
-  hour's start (UTC). That value is the first reading in the hour when the last
-  hour's reading is under 2 min old; after a restart or a silent counter it is the
-  `state` of the 5-minute statistics row before the hour (the counter's last value
-  before it). Until it is known, or with the counter missing or silent, the peak
-  limit is the budget's own rate (`peak_budget_kw`, no `hour_import_kwh`): on
-  2026-12-16 the HAN reader went silent for two days, the guard had no limit and the
-  plan, its "hour so far" also 0, reached a 3.4 kW day peak against 1.77 and 7.2 at
-  night against 4.45 (see `docs/battery-plan.md`); a missing row (or a failed fetch) is fetched
-  again, at most once a minute. The fuse and peak parts run on their own: a missing
+- Hour import so far (`hour_import_kwh`): per `grid_import_sensor` counter (kWh or Wh;
+  one or a list), its live value minus its value at the hour's start (UTC), and of
+  those the highest (a lagging or silent meter under-counts, and live that is the
+  optimistic side). A counter counts while it was reported within 2 min, or while
+  the phase sensors are (`battery_plan.trusted_counters`: MQTT does not write an
+  unchanged value, so a HAN counter that stands still because nothing is imported
+  looks old while the meter reports). Left out: a meter below its start (reset), and
+  one above 1.5 × the main fuse's power over the time so far (a meter that stood
+  still and resumed: on 2026-12-18 the HAN counter came back 69 kWh higher and the
+  guard took the hour as spent, limit 0). A meter's start is its first reading in
+  the hour when its last hour's reading is under 2 min old; after a restart or a
+  silent counter it is the `state` of the 5-minute statistics row before the hour
+  (the counter's last value before it), fetched again at most once a minute for the
+  meters without one. Until any meter counts, the peak limit is the budget's own
+  rate (`peak_budget_kw`, no `hour_import_kwh`): on 2026-12-16 the HAN reader went
+  silent for two days, the guard had no limit and the plan, its "hour so far" also
+  0, reached a 3.4 kW day peak against 1.77 and 7.2 at night against 4.45 (see
+  `docs/battery-plan.md`). A second, independent counter (an `integration` helper
+  on the inverter meter's grid power, import side) keeps the hour known while the
+  HAN reader is down. The fuse and peak parts run on their own: a missing
   fuse reading keeps the fuse's last values for 2 min (`MAX_AGE`) while the peak part
-  goes on, after that the guard is peak-only (no `room_a`, no inverter meter offset;
-  `ev_current_a` keeps its last value with a charger, so a fuse pause stays 0, else
-  None), so an old fuse limit does not cap the battery, and an error
-  in either part leaves the other working.
+  goes on, after that the guard is peak-only (no `room_a`; `ev_current_a` keeps its
+  last value with a charger, so a fuse pause stays 0, else None), so an old fuse
+  limit does not cap the battery, and an error in either part leaves the other
+  working. Peak-only with `inverter_grid_power_sensor`, `grid_kw` is that meter plus
+  the last offset to it, and the limit is shifted by that offset when positive (the
+  inverter's meter reading lower), so the heat pump can still be shed.
 - `peak_limit_kw` = what is left of the budget / the hours left in the hour, but at
   least a quarter (0 once over it): in the last quarter the limit is what is left x 4
   kW, still safe (the rest of the hour at it imports less than what is left) but no

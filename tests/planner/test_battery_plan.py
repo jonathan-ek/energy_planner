@@ -640,8 +640,8 @@ async def test_import_history_holds_the_current_hour_so_far():
 
     5-minute rows from the one before the hour to the plan's quarter (10:30 at
     10:31, also 10:30 at 10:40: the plan's first quarter is not counted twice).
-    Without the row before the hour (a gap) the hour is left out, as in the hourly
-    history; a lagging last row only leaves out its energy.
+    A meter without the row before the hour (a gap) is left out; of the others the
+    highest counts, so a lagging last row does not lower the hour.
     """
     h10 = dt.datetime(2026, 10, 25, 10, tzinfo=dt.UTC)
     five = dt.timedelta(minutes=5)
@@ -651,7 +651,13 @@ async def test_import_history_holds_the_current_hour_so_far():
     stats = {
         "hour": {"sensor.a": []},
         # sensor.b: no row before the hour, sensor.c: the 10:25 row lags
-        "5minute": {"sensor.a": rows, "sensor.b": rows[1:], "sensor.c": rows[:6]},
+        "5minute": {
+            "sensor.a": rows,
+            "sensor.b": rows[1:],
+            "sensor.c": rows[:6],
+            # A meter that stood still and resumed at 10:00 with the stop's energy
+            "sensor.j": [rows[0], {"start": h10.timestamp(), "change": 69.0}],
+        },
     }
     # The meters' live counters, reported at 10:38
     meters = MagicMock()
@@ -681,13 +687,18 @@ async def test_import_history_holds_the_current_hour_so_far():
             h10: 3.0
         }
         both = ["sensor.a", "sensor.b"]
-        assert await battery_plan._hourly_import(meters, both, h10, now) == {}
+        assert await battery_plan._hourly_import(meters, both, h10, now) == {h10: 3.0}
+        assert await battery_plan._hourly_import(meters, "sensor.b", h10, now) == {}
         lagging = ["sensor.a", "sensor.c"]
         assert await battery_plan._hourly_import(meters, lagging, h10, now) == {
-            h10: 2.5
+            h10: 3.0
         }
         later = h10 + dt.timedelta(minutes=40)
         assert await battery_plan._hourly_import(meters, "sensor.a", h10, later) == {
+            h10: 3.0
+        }
+        jumped = ["sensor.a", "sensor.j"]
+        assert await battery_plan._hourly_import(meters, jumped, h10, now, 13.8) == {
             h10: 3.0
         }
         # A meter that stands still: its 0 so far is not trusted
