@@ -29,3 +29,5 @@ actions:
   - delay: >-
       {{ (60 - now().minute) * 60 - now().second }}
 mode: single
+# A trigger during the hour's delay is dropped without a warning in the log
+max_exceeded: silent
