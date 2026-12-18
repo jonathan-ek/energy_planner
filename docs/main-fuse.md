@@ -53,13 +53,15 @@ three-phase and balanced: the car charger's current and the battery's grid charg
   `grid_limit_kw`, `ev_current_a` (None without `ev_charger_current_number`), `phase_a`,
   `house_a`, `over_a`, `updated`, and the peak guard's below.
 - `examples/battery/follow_battery_action.py` limits the import to the lowest of the
-  import target and `grid_limit_kw` (a guard older than 2 min is ignored) and its automation triggers on it; `follow_ev_action_automation.yml` sets
+  import target and `grid_limit_kw` (a guard older than 2 min gives its `peak_budget_kw`, the hour's budget rate, or nothing without a peak part) and its automation triggers on it; `follow_ev_action_automation.yml` sets
   the charger's current and pauses at 0. With Remote Dispatch: the plan's `charge`
   and manual `charge` slots get it as `import_limit_watts` (a manual charge is
   guarded too, the owner's choice, 2026-11-29) and, since `battery_charge` never
   discharges, switch to `grid_import` at it (without grid charging, down to the
   shutdown SOC) while the house is above it, as a hold does, so a surprise load is
-  covered from the battery; a `pause` without a target (or one
+  covered from the battery; a `sell` switches to `grid_import` at it while the house
+  is above the sell power plus it (`battery_discharge` covers nothing beyond its
+  power, so a sauna while selling was imported); a `pause` without a target (or one
   above `HOLD_IMPORT_MAX`) sends `grid_import` at it while the house is above it
   (`SHAVE_MIN_POWER` of hysteresis, back to `battery_hold` once the battery covers
   nothing, and not started at the shutdown SOC, where it would flip with

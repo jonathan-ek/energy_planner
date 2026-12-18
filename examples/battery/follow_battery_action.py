@@ -33,7 +33,8 @@
 # peak shaving does not limit grid charging on the S6-EH3P (19 kW with a 7.8 kW max
 # usable grid power), dispatch's import limit does:
 #   charge          battery_charge, import limit = the import target
-#   sell            battery_discharge down to the target
+#   sell            battery_discharge down to the target; grid_import at the
+#                   limit while the house is above the sell power plus the limit
 #   charge (manual) battery_charge at the slot's current, import limit = the guard's
 #                   (both charges: grid_import at the limit, as in a hold, while
 #                   the house is above it, since battery_charge never discharges)
@@ -235,6 +236,10 @@ if (
     and (dt_util.now() - checked).total_seconds() < GUARD_MAX_AGE
 ):
     guard_limit = int(guard_kw * 10) * 100
+elif guard is not None and guard.attributes.get("peak_budget_kw") is not None:
+    # An old guard (the integration not updating it): its hour's budget as the rate,
+    # which keeps the hour within it, rather than no limit (Dec 2026 audit)
+    guard_limit = int(guard.attributes["peak_budget_kw"] * 10) * 100
 # The lowest of the plan's target and the guard's limit, in every state
 limits = [w for w in (target_limit, guard_limit) if w is not None]
 grid_limit = min(limits) if limits else None
@@ -261,7 +266,8 @@ def shaving(limit):
             and get_float(BATTERY_POWER) > SHAVE_MIN_POWER
         )
     return (
-        battery_soc > shutdown_soc
+        # 0: the SOC unavailable (get_float's default), not a reason to import it all
+        (not battery_soc or battery_soc > shutdown_soc)
         and get_float(HOUSE_POWER) - get_float(PV_POWER) > limit + SHAVE_MIN_POWER
     )
 
@@ -309,11 +315,25 @@ elif DISPATCH and state == "sell" and soc is not None:
     power = MAX_DISCHARGE_POWER
     if current:
         power = min(current * get_float(BATTERY_VOLTAGE), power)
-    dispatch = {
-        "mode": "battery_discharge",
-        "power_watts": int(power / 100) * 100,
-        "soc_min": int(soc),
-    }
+    # The house above the sell power plus the limit, SHAVE_MIN_POWER of hysteresis
+    over = get_float(HOUSE_POWER) - get_float(PV_POWER) - power - (grid_limit or 0)
+    margin = -SHAVE_MIN_POWER if last_mode == "grid_import" else SHAVE_MIN_POWER
+    if grid_limit is not None and grid_limit <= HOLD_IMPORT_MAX and over > margin:
+        # battery_discharge gives its power and no more, so a load above it plus the
+        # limit (a sauna while selling) was imported: cover the house above the
+        # limit from the battery instead (it then discharges more than the sale)
+        dispatch = {
+            "mode": "grid_import",
+            "power_watts": grid_limit,
+            "allow_grid_charge": False,
+            "soc_min": int(soc),
+        }
+    else:
+        dispatch = {
+            "mode": "battery_discharge",
+            "power_watts": int(power / 100) * 100,
+            "soc_min": int(soc),
+        }
 elif DISPATCH and state == "pause":
     if target_limit is not None and get_state(SUN) == "above_horizon":
         # grid_import takes the house from the grid up to the target, then from the
