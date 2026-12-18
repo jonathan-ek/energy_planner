@@ -38,6 +38,7 @@ from homeassistant.util import dt as dt_utils
 from ..const import DOMAIN
 from . import ev, fuse, settings
 from .battery_plan import _hourly_import, actions_now, car_status
+from .tariff import fuse_power
 from .timeline import hour_start
 from .utils import get_tariff
 
@@ -47,6 +48,10 @@ _LOGGER = logging.getLogger(__name__)
 MAX_AGE = dt.timedelta(seconds=120)
 # How often the hour's start is fetched again while it is not known
 HOUR_START_RETRY = dt.timedelta(minutes=1)
+# The grid above the peak limit this long (the battery does not hold it): the heat
+# pump off for the rest of the hour. Longer than the inverter script's minute.
+PEAK_OVER_TIME = dt.timedelta(minutes=2)
+PEAK_OVER_KW = 0.1
 
 
 def _fresh(hass: HomeAssistant, entity_ids: list[str], now) -> bool:
@@ -102,7 +107,13 @@ async def _async_hour_start(
     month_start = dt_utils.start_of_local_day(
         dt_utils.as_local(hour).date().replace(day=1)
     )
-    history = await _hourly_import(hass, meters, month_start, hour)
+    history = await _hourly_import(
+        hass,
+        meters,
+        month_start,
+        hour,
+        fuse_power(settings.number(data["config"], "main_fuse")),
+    )
     starts = None
     if counters:
         before = hour - dt.timedelta(minutes=5)
@@ -185,15 +196,17 @@ def _hour_import(hass: HomeAssistant, meters: list[str], now) -> float | None:
 def _peak(hass: HomeAssistant, now: dt.datetime) -> dict | None:
     """Return the peak guard's limit and why, None without an import power charge.
 
-    Also None while the hour's import or the peak is not known (`_hour_import`).
+    None while the peak is not known; while the hour's import is not
+    (`_hour_import`), the budget's own rate.
     The plan's peaks only while the plan covers now.
     """
     data = hass.data[DOMAIN]
     tariff = get_tariff(hass)
     if not any(not charge.export for charge in tariff.power_charges):
         return None
-    imported = _hour_import(hass, _meters(data["config"]), now)
-    if imported is None:
+    meters = _meters(data["config"])
+    imported = _hour_import(hass, meters, now)
+    if imported is None and not meters:
         return None
     plan = data.get("plan")
     peaks = plan.peaks if plan is not None and plan.index_at(now) is not None else ()
@@ -202,6 +215,12 @@ def _peak(hass: HomeAssistant, now: dt.datetime) -> dict | None:
     )
     if budget is None:
         return None
+    if imported is None:
+        # The hour so far unknown (a silent counter, or its start not fetched yet):
+        # the budget's own rate, which keeps the hour within it whatever came before
+        # only if that was within it too; 2026-12-16 the HAN reader went silent and
+        # with no limit the hour reached 3.4 kW against 1.77
+        return {"peak_limit_kw": round(budget, 2), "peak_budget_kw": round(budget, 2)}
     return {
         "peak_limit_kw": round(fuse.peak_limit(budget, imported, now), 2),
         "peak_budget_kw": round(budget, 2),
@@ -291,6 +310,7 @@ def _fuse_part(
         ev_wanted=_car_wanted(hass, now),
         circuit_a=config.ev_circuit_fuse_a,
     )
+    limits["grid_kw"] = round(sum(reading.phase_kw), 2)
     offset = 0.0
     meter_kw = settings.reading(
         hass, config.inverter_grid_power_sensor, unit="kW", max_age=MAX_AGE, now=now
@@ -300,6 +320,27 @@ def _fuse_part(
         offset = sum(reading.phase_kw) - meter_kw
         limits["inverter_meter_offset_kw"] = round(offset, 2)
     return limits, offset
+
+
+def _heat_pump_off(data: dict, guard: dict, now: dt.datetime) -> None:
+    """Turn the heat pump off for the rest of the hour while the peak is at risk.
+
+    At risk: the grid (the phases' net import) above the peak limit by more than
+    `PEAK_OVER_KW` for `PEAK_OVER_TIME`, i.e. the battery does not hold it (empty,
+    or the load beyond its power). Kept in `peak_heat_pump_off` (read by the heat
+    pump action) and published as `heat_pump_off_until`. Needs the phase sensors.
+    """
+    off = data.get("peak_heat_pump_off")
+    if off is not None and now >= off:
+        off = None
+    grid, limit = guard.get("grid_kw"), guard.get("peak_limit_kw")
+    if grid is None or limit is None or grid <= limit + PEAK_OVER_KW:
+        data.pop("peak_over_since", None)
+    elif now - data.setdefault("peak_over_since", now) >= PEAK_OVER_TIME:
+        off = hour_start(now) + dt.timedelta(hours=1)
+    data["peak_heat_pump_off"] = off
+    if off is not None:
+        guard["heat_pump_off_until"] = off.astimezone(now.tzinfo).isoformat()
 
 
 def update_guard(hass: HomeAssistant) -> None:
@@ -341,6 +382,7 @@ def update_guard(hass: HomeAssistant) -> None:
         guard["grid_limit_kw"] = min(
             guard.get("grid_limit_kw", peak["peak_limit_kw"]), peak["peak_limit_kw"]
         )
+    _heat_pump_off(data, guard, now)
     if not guard:
         data["fuse_guard"] = None
         return

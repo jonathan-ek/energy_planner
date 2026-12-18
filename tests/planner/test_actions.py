@@ -119,6 +119,18 @@ def test_heat_pump_follows_the_plan():
     assert action["until"] == STARTS[2].isoformat()
 
 
+def test_heat_pump_off_for_the_peak():
+    """Test that the peak guard turns a planned run off until the hour ends."""
+    plan = make_plan(QUARTER, heat_pump=[True, True, False, False])
+    hour_end = QUARTER + dt.timedelta(hours=1)
+    action = resolve(situation(plan, heat_pump_off_until=hour_end)).heat_pump
+    assert (action["state"], action["source"]) == ("off", "peak")
+    assert action["until"] == hour_end.isoformat()
+    # Ended: the plan again
+    action = resolve(situation(plan, heat_pump_off_until=NOW)).heat_pump
+    assert (action["state"], action["source"]) == ("on", "plan")
+
+
 def test_heat_pump_without_heat_pump_power():
     """Test a plan made with heat_pump_power 0: no marginal prices, always off."""
     plan = make_plan(QUARTER, heat_pump=[False] * 4, marginal=[])

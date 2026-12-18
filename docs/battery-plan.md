@@ -107,10 +107,17 @@ with it off, self-use. An inverter script follows the action sensor
   only counts when its meter has the hour before: after a gap (HA or the meter down)
   the first hour holds the whole gap's energy, so it is dropped, also with one meter
   (a meter that books a missed hour in the next while reporting 0 for it, as Tibber's,
-  still needs a second source). The hour the plan starts in has no hourly row yet:
+  still needs a second source). An hour above the main fuse's power (`main_fuse` × 3
+  × 230 V, none without a fuse) is dropped too, for the plan and the peak guard: a
+  meter that stands still and resumes books the whole stop in one hour (the owner's
+  HAN reader, 16-18 Dec 2026: 69 kWh, the plan's day peak 69 kW, its hourly
+  statistics then spread over the stop by the Solis meter's power). The hour the plan starts in has no hourly row yet:
   its import so far comes from the 5-minute statistics up to the plan's first quarter
   (same rules), and the plan's quarters of that hour share what is left of each
-  target. Without it every re-plan within an hour saw only the quarters left and
+  target. It is left out while a meter's live state is over 5 minutes old: a meter
+  that stands still reads 0 so far, so each re-plan saw the hour empty (2026-12-16,
+  the HAN reader silent: 3.4 kW against a 1.77 kW day peak); left out, each quarter
+  only gets its share of the level. Without it every re-plan within an hour saw only the quarters left and
   thought them free (2026-11-22: 3.75 → 4.75 → 7.25 → 9.75 kW over 06-07, which
   reached 6.21 kW, about 110 kr on the month's day peak). Each hour's import is
   planned `PEAK_MARGIN_KW` (0.05 kW) below its target, the published `peak_levels`

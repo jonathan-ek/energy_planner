@@ -7,7 +7,8 @@ action published together (`Actions`), so they agree on the time and on the plan
 
 - battery: the manual slot covering now, else the plan (battery_action.py)
 - car: the plan's car power, `charge` without a fresh plan (ev.py)
-- heat pump: the plan, else the economy now (heat_pump.py)
+- heat pump: the plan, else the economy now (heat_pump.py); off while the peak
+  guard says the hour's peak is at risk
 - heat pump economy: the saving of heating with the heat pump now, worked out once
   for its sensors and the heat pump's fallback
 - mode: the plan's mode now, for the plan sensor
@@ -52,6 +53,8 @@ class Situation:
     car_status: str | None  # the charger's state, None without one
     outdoor: float | None  # °C
     indoor: float | None  # °C
+    # The peak guard turned the heat pump off until then (fuse_guard._heat_pump_off)
+    heat_pump_off_until: dt.datetime | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -134,6 +137,17 @@ def resolve(situation: Situation) -> Actions:
         return run.value if run is not None else None
 
     economy = part("heat_pump_economy", lambda: heat_pump_economy(situation))
+
+    def pump() -> dict:
+        result = heat_pump.action(
+            plan, now, economy or {}, config.margin_ore_per_kwh, config.heating_limit_c
+        )
+        off = situation.heat_pump_off_until
+        if result["state"] == "on" and off is not None and now < off:
+            until = off.astimezone(now.tzinfo).isoformat()
+            return {**result, "state": "off", "source": "peak", "until": until}
+        return result
+
     return Actions(
         plan=plan,
         battery=part(
@@ -151,16 +165,7 @@ def resolve(situation: Situation) -> Actions:
         car=part(
             "car", lambda: ev.ev_action(plan, now, ev.is_plugged(situation.car_status))
         ),
-        heat_pump=part(
-            "heat_pump",
-            lambda: heat_pump.action(
-                plan,
-                now,
-                economy or {},
-                config.margin_ore_per_kwh,
-                config.heating_limit_c,
-            ),
-        ),
+        heat_pump=part("heat_pump", pump),
         heat_pump_economy=economy,
         mode=part("mode", mode),
         errors=errors,

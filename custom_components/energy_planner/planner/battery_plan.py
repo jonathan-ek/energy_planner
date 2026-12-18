@@ -34,7 +34,13 @@ _LOGGER = logging.getLogger(__name__)
 FULL_SOC = 99
 
 
-async def _hourly_import(hass: HomeAssistant, statistic_ids, start, end):
+# A meter counter not reported for this long is taken to stand still
+METER_MAX_AGE = dt.timedelta(minutes=5)
+
+
+async def _hourly_import(
+    hass: HomeAssistant, statistic_ids, start, end, max_kw: float = 0.0
+):
     """Grid import (or export) per hour start (UTC) in kWh (= the hourly mean kW).
 
     `statistic_ids`: one energy sensor or a list, none: no history. With several, an
@@ -46,10 +52,14 @@ async def _hourly_import(hass: HomeAssistant, statistic_ids, start, end):
     An hour also only counts when its source has the hour before: after a gap (HA or
     the meter down) the first hour holds the whole gap's energy, also with one source.
     UTC keys: local ones would make the two hours when DST ends one.
+    An hour above `max_kw` (the main fuse's power, 0: none) is left out: a meter
+    that stood still and resumed books the whole stop in one hour (the owner's HAN
+    reader, 2026-12-18: 69 kWh), which would be the month's peak.
     The hour `end` is in has no hourly row yet: it holds the energy so far, from the
     5-minute statistics up to `end`'s quarter (the plan's first), left out when the
     row before the hour is missing (a gap), so a plan made mid-hour counts what the
-    hour already took.
+    hour already took. Also left out while a meter's live state is older than
+    `METER_MAX_AGE`: one that stands still reads 0 so far.
     """
     if not statistic_ids:
         return {}
@@ -80,7 +90,14 @@ async def _hourly_import(hass: HomeAssistant, statistic_ids, start, end):
     )
     hourly = {h: min(source[h] for source in sources) for h in hours if h >= start}
     current, until = hour_start(end), quarter_start(end)
-    if until > current >= start:
+    # A meter that stood still reads 0 so far: each re-plan would see the hour empty
+    # (2026-12-16: 3.4 kW day peak against 1.77). Left out, each quarter only gets
+    # its share of the level; a counter still while nothing is imported only shaves
+    # a little more.
+    if until > current >= start and all(
+        settings.reading(hass, statistic_id, max_age=METER_MAX_AGE, now=end) is not None
+        for statistic_id in ids
+    ):
         step = dt.timedelta(minutes=5)
         short = await get_instance(hass).async_add_executor_job(
             statistics_during_period,
@@ -110,7 +127,7 @@ async def _hourly_import(hass: HomeAssistant, statistic_ids, start, end):
                 )
         if sums and len(sums) == len(ids):
             hourly[current] = min(sums)
-    return hourly
+    return {h: kwh for h, kwh in hourly.items() if not max_kw or kwh <= max_kw}
 
 
 def car_status(hass: HomeAssistant) -> str | None:
@@ -285,6 +302,7 @@ def situation(hass: HomeAssistant, now: dt.datetime) -> Situation:
         car_status=car_status(hass),
         outdoor=settings.reading(hass, heat_pump.outdoor_sensor),
         indoor=settings.reading(hass, heat_pump.indoor_sensor),
+        heat_pump_off_until=data.get("peak_heat_pump_off"),
     )
 
 
@@ -389,14 +407,22 @@ async def async_update_plan(hass: HomeAssistant) -> None:
             fuse_power(settings.number(config, "main_fuse")),
         ),
         import_history=await _hourly_import(
-            hass, settings.get(config, "grid_import_sensor"), month_start, now
+            hass,
+            settings.get(config, "grid_import_sensor"),
+            month_start,
+            now,
+            fuse_power(settings.number(config, "main_fuse")),
         ),
         manual_slots=tuple(data.get("manual_slots", [])),
         last_plan=data.get("plan"),
         car=_car(hass),
         heat_pump=_heat_pump(hass),
         export_history=await _hourly_import(
-            hass, settings.get(config, "grid_export_sensor"), month_start, now
+            hass,
+            settings.get(config, "grid_export_sensor"),
+            month_start,
+            now,
+            fuse_power(settings.number(config, "main_fuse")),
         ),
         peak_days=settings.number(config, "power_charge_days"),
     )

@@ -467,6 +467,13 @@ def guard_at(hass, moment):
     return hass.data[DOMAIN]["fuse_guard"]
 
 
+def at_budget_rate(guard) -> bool:
+    """Return whether the guard holds the budget's rate (the hour so far unknown)."""
+    return (
+        guard["peak_limit_kw"] == pytest.approx(6.16) and "hour_import_kwh" not in guard
+    )
+
+
 async def test_peak_guard_counts_the_hour_from_the_counter():
     """Test the hour's start at its first reading, and without a fuse."""
     hour = SAUNA.replace(minute=0)
@@ -489,8 +496,8 @@ async def test_peak_guard_counts_the_hour_from_the_counter():
     assert guard["grid_limit_kw"] == pytest.approx(5.1, abs=0.06)  # less the margin
     assert guard["ev_current_a"] is None
     assert "room_a" not in guard
-    # A silent counter: no peak limit, and without a fuse no guard
-    assert guard_at(hass, SAUNA + dt.timedelta(minutes=5)) is None
+    # A silent counter: the budget's own rate (the hour so far unknown)
+    assert at_budget_rate(guard_at(hass, SAUNA + dt.timedelta(minutes=5)))
 
 
 async def test_peak_guard_after_a_restart_uses_the_statistics():
@@ -498,15 +505,15 @@ async def test_peak_guard_after_a_restart_uses_the_statistics():
     hour = SAUNA.replace(minute=0)
     plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
     hass = peak_hass({"sensor.counter": state(1002.2, "kWh", SAUNA)}, plan=plan)
-    assert guard_at(hass, SAUNA) is None
+    assert at_budget_rate(guard_at(hass, SAUNA))
     await run_tasks(hass, counter_at_hour=1000.0)
     guard = guard_at(hass, SAUNA)
     assert guard["hour_import_kwh"] == pytest.approx(2.2)
-    # A missing row leaves the hour without a peak limit
+    # A missing row leaves the hour at the budget's rate
     hass = peak_hass({"sensor.counter": state(1002.2, "kWh", SAUNA)}, plan=plan)
     guard_at(hass, SAUNA)
     await run_tasks(hass)
-    assert guard_at(hass, SAUNA) is None
+    assert at_budget_rate(guard_at(hass, SAUNA))
 
 
 async def test_peak_guard_and_fuse_take_the_lower_limit():
@@ -539,8 +546,41 @@ async def test_peak_guard_and_fuse_take_the_lower_limit():
     del states["sensor.counter"]
     del hass.data[DOMAIN]["fuse_guard_smoothing"]
     guard = guard_at(hass, SAUNA)
-    assert "peak_limit_kw" not in guard
+    assert at_budget_rate(guard)
     assert guard["grid_limit_kw"] == pytest.approx(4.1, abs=0.06)
+
+
+async def test_peak_guard_turns_the_heat_pump_off():
+    """Test the heat pump off for the hour once the grid stays above the limit."""
+    hour = SAUNA.replace(minute=0)
+    plan = dataclasses.replace(make_plan(hour, size=8), peaks=PEAKS)
+    states = {
+        "sensor.l1": state(2.0, "kW", SAUNA),
+        "sensor.l2": state(2.0, "kW", SAUNA),
+        "sensor.l3": state(2.0, "kW", SAUNA),
+        "sensor.counter": state(1002.2, "kWh", SAUNA),
+    }
+    config = {
+        "main_fuse": 20,
+        "fuse_margin": 0,
+        "grid_phase_import_sensors": ["sensor.l1", "sensor.l2", "sensor.l3"],
+    }
+    hass = peak_hass(states, config, plan)
+    guard_at(hass, SAUNA)
+    await run_tasks(hass, counter_at_hour=1000.0)
+    # 6 kW against the 5.28 kW limit: not yet, then after 2 minutes
+    assert "heat_pump_off_until" not in guard_at(hass, SAUNA)
+    later = SAUNA + dt.timedelta(minutes=2)
+    for entity_id in ("sensor.l1", "sensor.l2", "sensor.l3"):
+        states[entity_id] = state(2.0, "kW", later)
+    states["sensor.counter"] = state(1002.2, "kWh", later)
+    guard = guard_at(hass, later)
+    end = hour + dt.timedelta(hours=1)
+    assert guard["heat_pump_off_until"] == end.isoformat()
+    assert hass.data[DOMAIN]["peak_heat_pump_off"] == end
+    # Kept for the hour while the battery holds the limit again
+    states["sensor.l1"] = state(0.5, "kW", later)
+    assert guard_at(hass, later)["heat_pump_off_until"] == end.isoformat()
 
 
 async def test_peak_guard_retries_the_hour_start():
@@ -551,9 +591,9 @@ async def test_peak_guard_retries_the_hour_start():
     hass = peak_hass(states, plan=plan)
     guard_at(hass, SAUNA)
     await run_tasks(hass)
-    assert guard_at(hass, SAUNA + dt.timedelta(seconds=30)) is None
+    assert at_budget_rate(guard_at(hass, SAUNA + dt.timedelta(seconds=30)))
     assert not hass.tasks
-    assert guard_at(hass, SAUNA + dt.timedelta(minutes=1)) is None
+    assert at_budget_rate(guard_at(hass, SAUNA + dt.timedelta(minutes=1)))
     assert len(hass.tasks) == 1
     await run_tasks(hass, counter_at_hour=1000.0)
     guard = guard_at(hass, SAUNA + dt.timedelta(minutes=1))

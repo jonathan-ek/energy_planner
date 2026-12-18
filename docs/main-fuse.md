@@ -97,8 +97,11 @@ charge, with or without a fuse:
   hour's start (UTC). That value is the first reading in the hour when the last
   hour's reading is under 2 min old; after a restart or a silent counter it is the
   `state` of the 5-minute statistics row before the hour (the counter's last value
-  before it). Until it is known, or with the counter missing or silent, there is no
-  peak limit (the fuse part still works); a missing row (or a failed fetch) is fetched
+  before it). Until it is known, or with the counter missing or silent, the peak
+  limit is the budget's own rate (`peak_budget_kw`, no `hour_import_kwh`): on
+  2026-12-16 the HAN reader went silent for two days, the guard had no limit and the
+  plan, its "hour so far" also 0, reached a 3.4 kW day peak against 1.77 and 7.2 at
+  night against 4.45 (see `docs/battery-plan.md`); a missing row (or a failed fetch) is fetched
   again, at most once a minute. The fuse and peak parts run on their own: a missing
   fuse reading keeps the fuse's last values for 2 min (`MAX_AGE`) while the peak part
   goes on, after that the guard is peak-only (no `room_a`, no inverter meter offset;
@@ -114,6 +117,13 @@ charge, with or without a fuse:
   smoothed (`fuse.smooth`) as above, starting afresh at each hour so a tight hour's
   near-0 limit does not need a minute to rise in the next. On 2026-11-29: 2.2
   kWh by 20:15 of 6.16 leaves 5.3 kW for the rest of the hour.
+- Heat pump: when the grid (the phases' net import, attribute `grid_kw`) stays above
+  `peak_limit_kw` by more than 0.1 kW for 2 minutes, the battery does not hold the
+  limit (empty, or the load beyond its power), so `sensor.energy_planner_heat_pump_action`
+  turns a run `off` (source `peak`) until the hour ends (attribute
+  `heat_pump_off_until`). Two minutes, as the inverter script follows the limit once
+  a minute; an hour off costs little against 45 kr/kW. Needs the phase sensors (a
+  fuse); the owner's choice, 2026-12-18.
 - Limits: in the last minutes the limit can swing to 0 after a heavy start (right
   while the battery can cover). Charges on the mean of several peaks or one per day
   are approximate (`planned_kw` is a mean, not a per-hour threshold); exact for

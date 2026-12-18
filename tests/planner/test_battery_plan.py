@@ -204,8 +204,8 @@ async def test_inputs_from_the_settings_and_sensors(mock_hass):
     # This month's import, from the HAN meter by default; no export sensor
     month = dt.datetime(2026, 1, 1, tzinfo=TZ)
     assert [c.args[1:] for c in hourly.call_args_list] == [
-        ("sensor.matarstallning_aktiv_energi_uttag", month, NOW),
-        (None, month, NOW),
+        ("sensor.matarstallning_aktiv_energi_uttag", month, NOW, 13.8),
+        (None, month, NOW, 13.8),
     ]
     assert inputs.import_history == history
     assert (inputs.manual_slots, inputs.last_plan) == ((slot,), last)
@@ -653,6 +653,11 @@ async def test_import_history_holds_the_current_hour_so_far():
         # sensor.b: no row before the hour, sensor.c: the 10:25 row lags
         "5minute": {"sensor.a": rows, "sensor.b": rows[1:], "sensor.c": rows[:6]},
     }
+    # The meters' live counters, reported at 10:38
+    meters = MagicMock()
+    meters.states.get = lambda _id: SimpleNamespace(
+        state="1000.0", attributes={}, last_reported=h10 + dt.timedelta(minutes=38)
+    )
     recorder = MagicMock()
     recorder.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
     with (
@@ -672,19 +677,26 @@ async def test_import_history_holds_the_current_hour_so_far():
         ),
     ):
         now = h10 + dt.timedelta(minutes=31)
-        assert await battery_plan._hourly_import(MagicMock(), "sensor.a", h10, now) == {
+        assert await battery_plan._hourly_import(meters, "sensor.a", h10, now) == {
             h10: 3.0
         }
         both = ["sensor.a", "sensor.b"]
-        assert await battery_plan._hourly_import(MagicMock(), both, h10, now) == {}
+        assert await battery_plan._hourly_import(meters, both, h10, now) == {}
         lagging = ["sensor.a", "sensor.c"]
-        assert await battery_plan._hourly_import(MagicMock(), lagging, h10, now) == {
+        assert await battery_plan._hourly_import(meters, lagging, h10, now) == {
             h10: 2.5
         }
         later = h10 + dt.timedelta(minutes=40)
-        assert await battery_plan._hourly_import(
-            MagicMock(), "sensor.a", h10, later
-        ) == {h10: 3.0}
+        assert await battery_plan._hourly_import(meters, "sensor.a", h10, later) == {
+            h10: 3.0
+        }
+        # A meter that stands still: its 0 so far is not trusted
+        stale = h10 + dt.timedelta(minutes=44)
+        assert await battery_plan._hourly_import(meters, "sensor.a", h10, stale) == {}
+        # Above the main fuse's power: a meter that stood still and resumed
+        assert (
+            await battery_plan._hourly_import(meters, "sensor.a", h10, later, 2.9) == {}
+        )
 
 
 async def test_full_charge_is_recorded(mock_hass):

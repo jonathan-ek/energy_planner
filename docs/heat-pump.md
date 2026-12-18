@@ -61,7 +61,9 @@ heat: district heating at the season's energy price against electricity / COP.
   battery SOC), the saving sensor against the margin and the heating limit (source
   `fallback`); without a published spot price now or an outdoor temperature (just after a restart) no
   state (source `none`), so the
-  automation leaves the heat pump alone.
+  automation leaves the heat pump alone. While the battery can not hold the peak
+  guard's limit a run is `off` until the hour ends (source `peak`, see
+  `docs/main-fuse.md`).
   `examples/heat_pump/follow_heat_pump_action_automation.yml` sets `climate.hallen` to `heat` or
   `off` (only from `off` / `heat`, so cooling is left alone); the target stays at
   24 °C for now, to see how much it changes the use.
